@@ -355,9 +355,18 @@ function update_mysql_version()
   proxysql_mysql_version_string=$(proxysql_exec "$LINENO" "select variable_value from global_variables where variable_name like 'mysql-server_version'")
   check_cmd $? "$LINENO"  "Failed to select the mysql-server_version variables from ProxySQL."\
                           "\n-- Please check the ProxySQL connection parameters and status."
-  mysql_version_string=$(mysql_exec "$LINENO" "SELECT VERSION();" | tail -1 | cut -d'-' -f1 )
+  mysql_version_string=$(mysql_exec "$LINENO" "SELECT VERSION();")
   check_cmd $? "$LINENO"  "Failed to select the mysql version info from Cluster node."\
                           "\n-- Please check the PXC connection parameters and status."
+  mysql_version_string=$(printf '%s\n' "$mysql_version_string" | tail -1 | cut -d'-' -f1)
+
+  # Accept only a plain version number (e.g. 8.4.0) from the cluster node
+  if [[ ! $mysql_version_string =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    error "$LINENO" "Unexpected version string returned by the cluster node ${CLUSTER_HOSTNAME}:${CLUSTER_PORT}."\
+                    "\n-- Expected a version of the form X.Y.Z"
+    exit 1
+  fi
+
   if [[ $proxysql_mysql_version_string != "$mysql_version_string" ]]; then
     proxysql_exec "$LINENO" \
     "UPDATE global_variables
