@@ -258,6 +258,42 @@ sudo sed -i "0,/^[ \t]*maxNumWriters[ \t]*=.*$/s|^[ \t]*maxNumWriters[ \t]*=.*$|
   fi
 }
 
+@test "run percona-scheduler-admin --update-mysql-version with an invalid version string ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ update_mysql_version ]] && skip;
+
+  DEBUG_SQL_QUERY=1
+  local proxysql_mysql_version=$(proxysql_exec "select variable_value from runtime_global_variables where variable_name like 'mysql-server_version'" | awk '{print $0}')
+  [[ -n $proxysql_mysql_version ]]
+
+  # mysql client wrapper: returns an invalid version for SELECT VERSION(),
+  # passes everything else to the real client
+  local real_mysql=$(PATH=$WORKDIR:$PATH command -v mysql)
+  local wrapper_dir=$(mktemp -d "$WORKDIR/mysql-wrapper.XXXXXX")
+  cat > "$wrapper_dir/mysql" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+  if [[ \$arg == "SELECT VERSION();" ]]; then
+    echo "8.4.x"
+    exit 0
+  fi
+done
+exec "$real_mysql" "\$@"
+EOF
+  chmod 755 "$wrapper_dir"
+  chmod 755 "$wrapper_dir/mysql"
+
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --update-mysql-version
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "Unexpected version string returned by the cluster node" ]]
+
+  # mysql-server_version in ProxySQL must be unchanged
+  local new_proxysql_mysql_version=$(proxysql_exec "select variable_value from runtime_global_variables where variable_name like 'mysql-server_version'" | awk '{print $0}')
+  echo "$LINENO: before:$proxysql_mysql_version  after:$new_proxysql_mysql_version" >&2
+  [ "$proxysql_mysql_version" = "$new_proxysql_mysql_version" ]
+}
+
 @test "run the check for --adduser ($WSREP_CLUSTER_NAME)" {
   [[ -n $TEST_NAME && ! $TEST_NAME =~ adduser ]] && skip;
   DEBUG_SQL_QUERY=1
