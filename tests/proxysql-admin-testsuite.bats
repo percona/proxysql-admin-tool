@@ -1124,6 +1124,44 @@ fi
 
 }
 
+@test "run proxysql-admin --update-cluster with an invalid cluster address ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ update_cluster_basic ]] && skip;
+
+  # mysql client wrapper: adds an invalid address to the wsrep_incoming_addresses
+  # reply read by --update-cluster, passes everything else to the real client
+  local real_mysql=$(PATH=$WORKDIR:$PATH command -v mysql)
+  local wrapper_dir=$(mktemp -d "$WORKDIR/mysql-wrapper.XXXXXX")
+  cat > "$wrapper_dir/mysql" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+  if [[ \$arg == *wsrep_cluster_status*wsrep_incoming_addresses* ]]; then
+    set -o pipefail
+    "$real_mysql" "\$@" | sed '/^wsrep_incoming_addresses/s/\$/,192.0.2.1:abc/'
+    exit \$?
+  fi
+done
+exec "$real_mysql" "\$@"
+EOF
+  chmod 755 "$wrapper_dir"
+  chmod 755 "$wrapper_dir/mysql"
+
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/proxysql-admin --update-cluster
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "Invalid server address: 192.0.2.1:abc" ]]
+
+  # The invalid address must not have been added to ProxySQL
+  # (mysql_servers itself may change meanwhile, ProxySQL moves the nodes
+  # between the hostgroups)
+  local invalid_count=$(proxysql_exec "select count(*) from mysql_servers where hostname='192.0.2.1'")
+  echo "$LINENO: mysql_servers rows for 192.0.2.1 found:$invalid_count expected:0" >&2
+  [ "$invalid_count" -eq 0 ]
+  invalid_count=$(proxysql_exec "select count(*) from runtime_mysql_servers where hostname='192.0.2.1'")
+  echo "$LINENO: runtime_mysql_servers rows for 192.0.2.1 found:$invalid_count expected:0" >&2
+  [ "$invalid_count" -eq 0 ]
+}
+
 @test "run --update-cluster with read-only --write-node server ($WSREP_CLUSTER_NAME)" {
   [[ -n $TEST_NAME && ! $TEST_NAME =~ update_cluster_read_only_writer ]] && skip;
 

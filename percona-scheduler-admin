@@ -793,8 +793,21 @@ function get_all_hostgroups_from_writer_hostgroup()
 function add_servers_to_proxysql()
 {
   local server_list=$1
+  local ws_address ws_ip ws_port
+
+  # Check every address before adding any of them
   for i in ${server_list}; do
-    local ws_address ws_ip ws_port
+    ws_address=$(separate_ip_port_from_address "$i")
+    ws_ip=$(echo "$ws_address" | cut -d' ' -f1)
+    ws_port=$(echo "$ws_address" | cut -d' ' -f2)
+    if ! is_valid_server_address "$ws_ip" "$ws_port"; then
+      error "$LINENO" "Invalid server address: ${i//[^A-Za-z0-9._:\[\]-]/?}"\
+                      "\n-- Expected host:port, where host is a host name or an IP address"
+      exit 1
+    fi
+  done
+
+  for i in ${server_list}; do
     ws_address=$(separate_ip_port_from_address "$i")
     ws_ip=$(echo "$ws_address" | cut -d' ' -f1)
     ws_port=$(echo "$ws_address" | cut -d' ' -f2)
@@ -1797,10 +1810,10 @@ function update_cluster()
     [[ $? -ne 0 || -z $status ]] && continue;
 
     local cluster_status
-    cluster_status=$(echo -en "$status" | grep "wsrep_cluster_status" | cut -f2)
+    cluster_status=$(printf '%s\n' "$status" | grep "wsrep_cluster_status" | cut -f2)
     if [[ $cluster_status == "Primary" ]]; then
       debug "$LINENO" "Using informataion from the ProxySQL node list"
-      cluster_addresses=$(echo -en "$status" | grep "wsrep_incoming_addresses" | cut -f2 | tr ',' ' ')
+      cluster_addresses=$(printf '%s\n' "$status" | grep "wsrep_incoming_addresses" | cut -f2 | tr ',' ' ')
       break
     fi
   done
@@ -1813,10 +1826,10 @@ function update_cluster()
                "--skip-column-names --silent")
     if [[ $? -eq 0 && -n $status ]]; then
       local cluster_status
-      cluster_status=$(echo -en "$status" | grep "wsrep_cluster_status" | cut -f2)
+      cluster_status=$(printf '%s\n' "$status" | grep "wsrep_cluster_status" | cut -f2)
       if [[ $cluster_status == "Primary" ]]; then
         debug "$LINENO" "Using informataion from the CLUSTER_HOSTNAME:$CLUSTER_HOSTNAME"
-        cluster_addresses=$(echo -en "$status" | grep "wsrep_incoming_addresses" | cut -f2 | tr ',' ' ')
+        cluster_addresses=$(printf '%s\n' "$status" | grep "wsrep_incoming_addresses" | cut -f2 | tr ',' ' ')
       fi
     fi
   fi
