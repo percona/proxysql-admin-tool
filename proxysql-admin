@@ -702,7 +702,7 @@ function enable_proxysql() {
           offline_hostgroup IN ($all_hostgroups)")
     check_cmd $? "$LINENO" "Could not retrieve hostgroup information from ProxySQL"\
                          "\n-- Please check the ProxySQL connection parameters and status."
-    if [[ -n $check_hgs && $check_hgs -ne 0 ]]; then
+    if [[ -n $check_hgs && $check_hgs != 0 ]]; then
       error "$LINENO" "One or more of the hostgroups($all_hostgroups) is already being used" \
                     "\n-- by ProxySQL in mysql_galera_hostgroups." \
                     "\n-- To avoid conflicts, please use different values for the hostgroups."
@@ -810,7 +810,7 @@ function enable_proxysql() {
                              "\n-- Please check the ProxySQL connection parameters and status."
         exit 1
       fi
-      if [[ $is_read_only -eq 1 ]]; then
+      if [[ $is_read_only == 1 ]]; then
         if [[ $FORCE -eq 1 ]]; then
             warning "$LINENO" "The specified write node ($WRITE_NODE) is read-only"
         else
@@ -833,7 +833,7 @@ function enable_proxysql() {
         local is_read_only
         is_read_only=$(exec_sql "$LINENO" "$CLUSTER_USERNAME" "$CLUSTER_PASSWORD" "$ws_ip" "$ws_port" \
           "select @@global.read_only")
-        if [[ $? -eq 0 && $is_read_only -eq 0 ]]; then
+        if [[ $? -eq 0 && $is_read_only == 0 ]]; then
           writer_ws_ip=$ws_ip
           writer_ws_port=$ws_port
           writer_ws_address=$(combine_ip_port_into_address "$writer_ws_ip" "$writer_ws_port")
@@ -871,7 +871,7 @@ function enable_proxysql() {
         local is_read_only
         is_read_only=$(exec_sql "$LINENO" "$CLUSTER_USERNAME" "$CLUSTER_PASSWORD" "$ws_ip" "$ws_port" \
           "select @@global.read_only")
-        if [[ $? -eq 0 && $is_read_only -eq 1 ]]; then
+        if [[ $? -eq 0 && $is_read_only == 1 ]]; then
           writer_ws_ip=$ws_ip
           writer_ws_port=$ws_port
           writer_ws_address=$(combine_ip_port_into_address "$writer_ws_ip" "$writer_ws_port")
@@ -1088,7 +1088,7 @@ function enable_proxysql() {
             match_digest = '^SELECT.*FOR UPDATE'")
       check_cmd $? "$LINENO" "Failed to retrieve query rules from ProxySQL."\
                            "\n-- Please check the ProxySQL connection parameters and status."
-      if [[ $writer_query_rule_check -ge 1 ]]; then
+      if [[ $writer_query_rule_check =~ ^[0-9]+$ && $writer_query_rule_check -ge 1 ]]; then
         if [[ $FORCE -eq 1 ]]; then
           # issue a warning
           warning $LINENO "Query rules already exist for user:$SAFE_CLUSTER_APP_USERNAME" \
@@ -1121,7 +1121,7 @@ function enable_proxysql() {
       check_cmd $? "$LINENO" "Failed to retrieve query rules from ProxySQL."\
                            "\n-- Please check the ProxySQL connection parameters and status."
 
-      if [[ $reader_query_rule_check -ge 1 ]]; then
+      if [[ $reader_query_rule_check =~ ^[0-9]+$ && $reader_query_rule_check -ge 1 ]]; then
         if [[ $FORCE -eq 1 ]]; then
           # issue a warning
           warning $LINENO "Query rules already exist for user:$SAFE_CLUSTER_APP_USERNAME" \
@@ -1157,7 +1157,7 @@ function enable_proxysql() {
                                 grep -v variable_value)
     check_cmd $? "$LINENO" "Failed to get the node-check-interval value from ProxySQL."\
                          "\n-- Please check the ProxySQL connection parameters and status."
-    if [[ $healthcheck_value -ne $NODE_CHECK_INTERVAL ]]; then
+    if [[ $healthcheck_value != "$NODE_CHECK_INTERVAL" ]]; then
       echo ""
       warning "$LINENO" "Changing the node check interval to $NODE_CHECK_INTERVAL" \
               "\n-- This is a global setting and will affect all Galera clusters" \
@@ -1376,7 +1376,7 @@ function is_mode_singlewrite()
             FROM mysql_galera_hostgroups
             WHERE writer_hostgroup = $write_hg")
 
-  if [[ -n $data && $data -eq 1 ]]; then
+  if [[ -n $data && $data == 1 ]]; then
     return 0
   else
     return 1
@@ -1415,7 +1415,7 @@ function update_cluster()
     local is_read_only
     is_read_only=$(exec_sql "$LINENO" "$CLUSTER_USERNAME" "$CLUSTER_PASSWORD" "$ws_ip" "$ws_port" \
       "select @@global.read_only")
-    if [[ $? -eq 0 && $is_read_only -eq 1 ]]; then
+    if [[ $? -eq 0 && $is_read_only == 1 ]]; then
       writer_ws_ip=$ws_ip
       writer_ws_port=$ws_port
       writer_ws_address=$(combine_ip_port_into_address "$writer_ws_ip" "$writer_ws_port")
@@ -1590,7 +1590,7 @@ function update_cluster()
 
       # If it exists, then we need to update the table, otherwise
       # ignore
-      if [[ -z $data || $data -eq 0 ]]; then
+      if [[ -z $data || $data == 0 ]]; then
         warning "$LINENO" "Could not find write-node in list of cluster nodes: $writer_ws_address"
       else
         # The server exists
@@ -1646,7 +1646,7 @@ function update_cluster()
                   FROM runtime_mysql_servers
                   WHERE
                     hostgroup_id = $WRITER_HOSTGROUP_ID")
-        [[ -n $data && $data -eq 1 ]] && break
+        [[ -n $data && $data == 1 ]] && break
 
         sleep 2
       done
@@ -1710,7 +1710,7 @@ function check_if_enabled()
     # No data, there is no entry in mysql_galera_hostgroups
     return 1
   else
-    if [[ $data -eq 0 ]]; then
+    if [[ $data == 0 ]]; then
       # The entry exists, but is not active
       return 2
     fi
@@ -2626,7 +2626,7 @@ function main() {
       check_cmd $? "$LINENO" "Galera hostgroup retrieval failed."\
                            "\n-- Please check the ProxySQL connection parameters and status."
 
-      if [[ $hostgroup_in_use -eq 0 ]]; then
+      if [[ $hostgroup_in_use == 0 ]]; then
         # hostgroup is not in use, so we need to enable it
         echo -e "ProxySQL has not been configured, enabling"
         enable_proxysql
@@ -2676,7 +2676,7 @@ function main() {
     # than the backend connection limit.
     local incoming_max
     incoming_max=$(proxysql_exec "$LINENO" "select variable_value from global_variables where variable_name like 'mysql-max_connections'")
-    if [[ -n $incoming_max && $incoming_max -lt $MAX_CONNECTIONS ]]; then
+    if [[ $incoming_max =~ ^[0-9]+$ && $incoming_max -lt $MAX_CONNECTIONS ]]; then
       warning "$LINENO" "The value of the '--max-connections' option($MAX_CONNECTIONS) exceeds"
       echo "-- the limit on incoming client connections($incoming_max). The limit on incoming"
       echo "-- connections may be increased by changing the value of 'mysql-max_connections'"

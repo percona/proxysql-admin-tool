@@ -491,7 +491,7 @@ function cluster_in_proxysql_check() {
                           WHERE comment like '% hgW:${write_hg}%'")
 
 
-  if [[ $is_scheduler_active -eq 1 ]]; then
+  if [[ $is_scheduler_active == 1 ]]; then
      return
   fi
 
@@ -508,7 +508,7 @@ function cluster_in_proxysql_check() {
 
   # If there are no hostgroups with this writer hostgroup id
   # then return failure
-  if [[ $hostgroup_in_use -eq 0 ]]; then
+  if [[ $hostgroup_in_use == 0 ]]; then
     error "$LINENO" "The cluster (with writer hostgroup:$WRITER_HOSTGROUP_ID) has not been configured in ProxySQL"
     exit 1
   fi
@@ -866,20 +866,20 @@ function is_native_scheduler_in_use()
             FROM runtime_mysql_group_replication_hostgroups
             WHERE active=1")
   [[ $? -ne 0 ]] && return 255
-  [[ $count -gt 0 ]] && return 0
+  [[ $count =~ ^[0-9]+$ && $count -gt 0 ]] && return 0
 
   count=$(proxysql_exec "$LINENO" \
           "SELECT COUNT(*)
             FROM runtime_mysql_galera_hostgroups
             WHERE active=1")
   [[ $? -ne 0 ]] && return 255
-  [[ $count -gt 0 ]] && return 0
+  [[ $count =~ ^[0-9]+$ && $count -gt 0 ]] && return 0
 
   count=$(proxysql_exec "$LINENO" \
           "SELECT COUNT(*)
             FROM runtime_mysql_replication_hostgroups")
   [[ $? -ne 0 ]] && return 255
-  [[ $count -gt 0 ]] && return 0
+  [[ $count =~ ^[0-9]+$ && $count -gt 0 ]] && return 0
 
   return 1
 }
@@ -895,7 +895,7 @@ function is_go_scheduler_in_use()
             WHERE active=1 AND
             filename LIKE '%pxc_scheduler_handler'")
   [[ $? -ne 0 ]] && return 255
-  [[ $count -gt 0 ]] && return 0
+  [[ $count =~ ^[0-9]+$ && $count -gt 0 ]] && return 0
   return 1
 }
 
@@ -910,7 +910,7 @@ function is_other_scheduler_in_use()
             WHERE active=1 AND
             filename NOT LIKE '%pxc_scheduler_handler'")
   [[ $? -ne 0 ]] && return 255
-  [[ $count -gt 0 ]] && return 0
+  [[ $count =~ ^[0-9]+$ && $count -gt 0 ]] && return 0
   return 1
 }
 

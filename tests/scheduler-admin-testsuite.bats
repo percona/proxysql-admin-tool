@@ -1142,3 +1142,80 @@ sudo sed -i "0,/^[ \t]*maxNumWriters[ \t]*=.*$/s|^[ \t]*maxNumWriters[ \t]*=.*$|
   # Reset
   run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --update-cluster --remove-all-servers
 }
+
+# Creates a mysql client wrapper that answers "select @@global.read_only"
+# with the given reply and passes everything else to the real client.
+# Outputs the directory that contains the wrapper.
+function make_read_only_wrapper() {
+  local reply=$1
+  local real_mysql wrapper_dir
+  real_mysql=$(PATH=$WORKDIR:$PATH command -v mysql)
+  wrapper_dir=$(mktemp -d "$WORKDIR/mysql-wrapper.XXXXXX")
+  cat > "$wrapper_dir/mysql" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+  if [[ \$arg == "select @@global.read_only" ]]; then
+    echo "$reply"
+    exit 0
+  fi
+done
+exec "$real_mysql" "\$@"
+EOF
+  chmod 755 "$wrapper_dir" "$wrapper_dir/mysql"
+  echo "$wrapper_dir"
+}
+
+# A read_only reply other than 0 or 1 must not be evaluated as a number
+# ("1-1" would evaluate to 0, "2-1" to 1)
+@test "test --enable with a non-numeric read_only reply ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ read_only_reply ]] && skip;
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --disable
+  [ "$status" -eq 0 ]
+
+  # No node can be used as the writer
+  local wrapper_dir
+  wrapper_dir=$(make_read_only_wrapper "1-1")
+  echo "$LINENO : percona-scheduler-admin --enable (read_only reply: 1-1)" >&2
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --enable <<< 'n'
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "Could not find a writer node" ]]
+
+  # Restore
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --enable <<< 'n'
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+}
+
+@test "test --update-cluster --write-node with a non-numeric read_only reply ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ read_only_reply ]] && skip;
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --enable <<< 'n'
+  [ "$status" -eq 0 ]
+
+  # The write node is not read-only
+  local wrapper_dir writer_node
+  wrapper_dir=$(make_read_only_wrapper "2-1")
+  echo "$LINENO : percona-scheduler-admin --update-cluster --write-node=${HOST_IP}:${PORT_2} (read_only reply: 2-1)" >&2
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --update-cluster --write-node=${HOST_IP}:${PORT_2}
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 0 ]
+
+  writer_node=$(proxysql_exec "select port from runtime_mysql_servers where hostgroup_id = $WRITER_HOSTGROUP_ID " | awk '{print $0}')
+  echo "$LINENO : writer port:$writer_node expected:$PORT_2" >&2
+  [ "$writer_node" -eq "$PORT_2" ]
+
+  # Restore
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --enable <<< 'n'
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+}

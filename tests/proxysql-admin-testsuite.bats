@@ -1045,6 +1045,109 @@ fi
 }
 
 
+# Creates a mysql client wrapper that answers "select @@global.read_only"
+# with the given reply and passes everything else to the real client.
+# Outputs the directory that contains the wrapper.
+function make_read_only_wrapper() {
+  local reply=$1
+  local real_mysql wrapper_dir
+  real_mysql=$(PATH=$WORKDIR:$PATH command -v mysql)
+  wrapper_dir=$(mktemp -d "$WORKDIR/mysql-wrapper.XXXXXX")
+  cat > "$wrapper_dir/mysql" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+  if [[ \$arg == "select @@global.read_only" ]]; then
+    echo "$reply"
+    exit 0
+  fi
+done
+exec "$real_mysql" "\$@"
+EOF
+  chmod 755 "$wrapper_dir" "$wrapper_dir/mysql"
+  echo "$wrapper_dir"
+}
+
+# A read_only reply other than 0 or 1 must not be evaluated as a number
+# ("1-1" would evaluate to 0, "2-1" to 1)
+@test "test --enable with a non-numeric read_only reply ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ read_only_reply ]] && skip;
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  [ "$status" -eq 0 ]
+
+  # No node can be used as the writer
+  local wrapper_dir
+  wrapper_dir=$(make_read_only_wrapper "1-1")
+  echo "$LINENO : proxysql-admin --enable (read_only reply: 1-1)" >&2
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable <<< 'n'
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 1 ]
+  [[ "$output" =~ "Could not find a writer node" ]]
+
+  # Restore
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable <<< 'n'
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+}
+
+@test "test --enable --write-node with a non-numeric read_only reply ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ read_only_reply ]] && skip;
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  [ "$status" -eq 0 ]
+
+  # The write node is not read-only
+  local wrapper_dir
+  wrapper_dir=$(make_read_only_wrapper "2-1")
+  echo "$LINENO : proxysql-admin --enable --write-node=${HOST_IP}:${PORT_2} (read_only reply: 2-1)" >&2
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable --write-node=${HOST_IP}:${PORT_2} <<< 'n'
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 0 ]
+
+  sleep 10
+  dump_runtime_nodes $LINENO "after write node"
+  retrieve_writer_info $WRITER_HOSTGROUP_ID
+  echo "$LINENO : writer port:${write_port[0]} expected:$PORT_2" >&2
+  [ "${write_port[0]}" -eq $PORT_2 ]
+
+  # Restore
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable <<< 'n'
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+}
+
+@test "test --update-cluster --write-node with a non-numeric read_only reply ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ read_only_reply ]] && skip;
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable <<< 'n'
+  [ "$status" -eq 0 ]
+
+  # The write node is not read-only
+  local wrapper_dir
+  wrapper_dir=$(make_read_only_wrapper "2-1")
+  echo "$LINENO : proxysql-admin --update-cluster --write-node=${HOST_IP}:${PORT_2} (read_only reply: 2-1)" >&2
+  run sudo PATH=$wrapper_dir:$WORKDIR:$PATH $WORKDIR/proxysql-admin --update-cluster --write-node=${HOST_IP}:${PORT_2}
+  echo "$output" >&2
+  rm -rf "$wrapper_dir"
+  [ "$status" -eq 0 ]
+
+  # Restore
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  [ "$status" -eq 0 ]
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable <<< 'n'
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+}
+
+
 # Test --update-cluster
 @test "test --update-cluster ($WSREP_CLUSTER_NAME)" {
   [[ -n $TEST_NAME && ! $TEST_NAME =~ update_cluster_basic ]] && skip;
