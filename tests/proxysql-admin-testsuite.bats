@@ -40,6 +40,12 @@ else
   HOST_IP="127.0.0.1"
 fi
 
+# Runs after every test: if a test failed while the PXC nodes or ProxySQL
+# used test server certificates, put the original certificates back
+teardown() {
+  restore_test_server_certs
+}
+
 
 @test "run proxysql-admin -d ($WSREP_CLUSTER_NAME)" {
   run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin -d
@@ -1308,9 +1314,289 @@ fi
       --proxysql-username=admin --proxysql-password=admin --proxysql-hostname=localhost --proxysql-port=6032 \
       --cluster-username=admin --cluster-password=admin --cluster-hostname=localhost --cluster-port=$PORT_1 \
       --monitor-username=monitor --monitor-password=monitor \
-      --cluster-app-username=${WSREP_CLUSTER_NAME} --cluster-app-password=passw0rd \
+      --cluster-app-username=${WSREP_CLUSTER_NAME} --cluster-app-password=passw0rd
   echo "$output" >& 2
   [ "$status" -eq 0 ]
+}
+
+# Server certificate verification for the connections made by the scripts
+@test "test --cluster-ssl-ca and --proxysql-ssl-mode ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ client_ssl ]] && skip;
+
+  # All the nodes of a test cluster use the certificates of the first node
+  local cluster_ca="$PXC_BASEDIR/${WSREP_CLUSTER_NAME}1/ca.pem"
+  # The defaults: a CA without a mode means VERIFY_CA (cluster), and a mode
+  # without a CA uses $PROXYSQL_DATADIR/proxysql-ca.pem (local ProxySQL)
+  local ssl_options=(--cluster-ssl-ca="$cluster_ca" --proxysql-ssl-mode=VERIFY_CA)
+  # Both the mode and the CA set explicitly, for the cluster and ProxySQL
+  local explicit_ssl_options=(--cluster-ssl-mode=VERIFY_CA --cluster-ssl-ca="$cluster_ca"
+                              --proxysql-ssl-mode=VERIFY_CA --proxysql-ssl-ca="$PROXYSQL_DATADIR/proxysql-ca.pem")
+  local tmp_dir unrelated_ca have_ssl
+
+  tmp_dir=$(mktemp -d "$WORKDIR/client_ssl.XXXXXX")
+  unrelated_ca=$(create_unrelated_ca "$tmp_dir")
+  echo "$LINENO : cluster CA: $cluster_ca  unrelated CA: $unrelated_ca" >&2
+  # The cluster CA file exists and can be read
+  [ -r "$cluster_ca" ]
+  # The unrelated CA was created
+  [ -n "$unrelated_ca" ]
+
+  # ProxySQL must accept SSL connections on the admin interface
+  have_ssl=$(enable_proxysql_have_ssl)
+  echo "$LINENO : previous mysql-have_ssl: $have_ssl" >&2
+  # The previous mysql-have_ssl value was read (needed to restore it at the end)
+  [ -n "$have_ssl" ]
+
+  echo "$LINENO : proxysql-admin --disable" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  echo "$output" >& 2
+  # Start from a cluster that is not configured in ProxySQL
+  [ "$status" -eq 0 ]
+
+  # --------------------------------
+  # A CA that did not sign the cluster certificates: fails before
+  # anything is configured
+  echo "$LINENO : proxysql-admin --enable --cluster-ssl-ca=<unrelated CA>" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable \
+          --cluster-ssl-ca="$unrelated_ca" <<< 'n'
+  echo "$output" >& 2
+  # --enable fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the cluster certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+  # The hint shows that the CA alone enabled VERIFY_CA
+  [[ "$output" =~ Server.certificate.verification.is.enabled.\(VERIFY_CA\) ]]
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled
+  echo "$output" >& 2
+  # Nothing was configured in ProxySQL by the failed --enable
+  [ "$status" -ne 0 ]
+
+  # --------------------------------
+  # The right CAs: the operations succeed
+  echo "$LINENO : proxysql-admin --enable ${ssl_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable "${ssl_options[@]}" <<< 'n'
+  echo "$output" >& 2
+  # --enable works with the cluster CA and the ProxySQL CA from the datadir
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --update-cluster ${ssl_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --update-cluster "${ssl_options[@]}"
+  echo "$output" >& 2
+  # --update-cluster works with verification enabled
+  [ "$status" -eq 0 ]
+  # No node was skipped (--update-cluster exits with 0 even if it cannot connect to a node)
+  [[ ! "$output" =~ ERROR ]]
+
+  echo "$LINENO : proxysql-admin --syncusers --use-stdin-for-credentials ${explicit_ssl_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --syncusers --use-stdin-for-credentials "${explicit_ssl_options[@]}"
+  echo "$output" >& 2
+  # The explicit modes and CAs work, also when the credentials are passed through stdin
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --is-enabled ${ssl_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled "${ssl_options[@]}"
+  echo "$output" >& 2
+  # The cluster is configured in ProxySQL
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-status --proxysql-ssl-mode=VERIFY_CA" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-status --main --table=mysql_galera_hostgroups \
+          --proxysql-ssl-mode=VERIFY_CA
+  echo "$output" >& 2
+  # proxysql-status works with the ProxySQL CA from the datadir
+  [ "$status" -eq 0 ]
+
+  # --------------------------------
+  # A CA that did not sign the ProxySQL certificate
+  echo "$LINENO : proxysql-admin --is-enabled --proxysql-ssl-ca=<unrelated CA>" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled --proxysql-ssl-ca="$unrelated_ca"
+  echo "$output" >& 2
+  # proxysql-admin fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the ProxySQL certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+  # The hint shows that the CA alone enabled VERIFY_CA
+  [[ "$output" =~ Server.certificate.verification.is.enabled.\(VERIFY_CA\) ]]
+  # The hint for ProxySQL also mentions its SSL settings
+  [[ "$output" =~ ProxySQL.accepts.SSL.connections ]]
+
+  echo "$LINENO : proxysql-status --proxysql-ssl-ca=<unrelated CA>" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-status --main --table=mysql_galera_hostgroups \
+          --proxysql-ssl-ca="$unrelated_ca"
+  echo "$output" >& 2
+  # proxysql-status fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the ProxySQL certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled
+  echo "$output" >& 2
+  # The configuration was not changed by the failed connections
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --disable ${ssl_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable "${ssl_options[@]}"
+  echo "$output" >& 2
+  # --disable works with verification enabled
+  [ "$status" -eq 0 ]
+
+  restore_proxysql_have_ssl "$have_ssl"
+  rm -rf "$tmp_dir"
+}
+
+# Server certificate verification with VERIFY_IDENTITY: the server
+# certificates must also be issued for the host names that the scripts
+# connect to (CLUSTER_HOSTNAME, the node addresses, PROXYSQL_HOSTNAME)
+@test "test --cluster-ssl-mode=VERIFY_IDENTITY and --proxysql-ssl-mode=VERIFY_IDENTITY ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ client_ssl ]] && skip;
+
+  local nodes=("$PORT_1" "$PORT_2" "$PORT_3")
+  local tmp_dir test_ca have_ssl
+  local identity_options
+
+  # The test certificates must be readable by the servers, which run as the
+  # owner of $WORKDIR (create_test_server_certs gives the files to that user)
+  tmp_dir=$(mktemp -d "$WORKDIR/client_ssl_identity.XXXXXX")
+  run create_test_server_certs "$tmp_dir"
+  echo "$output" >&2
+  # The test CA and the server certificates were created
+  [ "$status" -eq 0 ]
+  test_ca="$tmp_dir/ca.pem"
+  identity_options=(--cluster-ssl-mode=VERIFY_IDENTITY --cluster-ssl-ca="$test_ca"
+                    --proxysql-ssl-mode=VERIFY_IDENTITY --proxysql-ssl-ca="$test_ca")
+
+  # ProxySQL must accept SSL connections on the admin interface
+  have_ssl=$(enable_proxysql_have_ssl)
+  echo "$LINENO : previous mysql-have_ssl: $have_ssl" >&2
+  # The previous mysql-have_ssl value was read (needed to restore it at the end)
+  [ -n "$have_ssl" ]
+
+  echo "$LINENO : proxysql-admin --disable" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  echo "$output" >& 2
+  # Start from a cluster that is not configured in ProxySQL
+  [ "$status" -eq 0 ]
+
+  # --------------------------------
+  # Certificates issued for the host names used: the operations succeed
+  run install_pxc_test_certs "$tmp_dir" server "${nodes[@]}"
+  echo "$output" >& 2
+  # The nodes now use the test server certificate
+  [ "$status" -eq 0 ]
+
+  run install_proxysql_test_certs "$tmp_dir" server
+  echo "$output" >& 2
+  # ProxySQL now uses the test server certificate
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --enable ${identity_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable "${identity_options[@]}" <<< 'n'
+  echo "$output" >& 2
+  # --enable works with VERIFY_IDENTITY for both connections
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --update-cluster ${identity_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --update-cluster "${identity_options[@]}"
+  echo "$output" >& 2
+  # --update-cluster works (it also connects to the node addresses, e.g. 127.0.0.1)
+  [ "$status" -eq 0 ]
+  # No node was skipped (--update-cluster exits with 0 even if it cannot connect to a node)
+  [[ ! "$output" =~ ERROR ]]
+
+  echo "$LINENO : proxysql-admin --is-enabled ${identity_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled "${identity_options[@]}"
+  echo "$output" >& 2
+  # The cluster is configured in ProxySQL
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-status --proxysql-ssl-mode=VERIFY_IDENTITY" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-status --main --table=mysql_galera_hostgroups \
+          --proxysql-ssl-mode=VERIFY_IDENTITY
+  echo "$output" >& 2
+  # proxysql-status works with VERIFY_IDENTITY (the datadir CA is now the test CA)
+  [ "$status" -eq 0 ]
+
+  # --------------------------------
+  # A ProxySQL certificate signed by the right CA, but issued for another host name
+  run install_proxysql_test_certs "$tmp_dir" wrong-host
+  echo "$output" >& 2
+  # ProxySQL now uses the wrong-host certificate
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --is-enabled ${identity_options[*]} (wrong host name)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled "${identity_options[@]}"
+  echo "$output" >& 2
+  # proxysql-admin fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the ProxySQL certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+  # The hint mentions the host name check
+  [[ "$output" =~ issued.for.the.hostname.used.for.the.connection ]]
+
+  echo "$LINENO : proxysql-admin --is-enabled --proxysql-ssl-mode=VERIFY_CA (wrong host name)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled \
+          --proxysql-ssl-mode=VERIFY_CA --proxysql-ssl-ca="$test_ca"
+  echo "$output" >& 2
+  # VERIFY_CA does not check the host name, so the same certificate is accepted
+  [ "$status" -eq 0 ]
+
+  run install_proxysql_test_certs "$tmp_dir" server
+  echo "$output" >& 2
+  # ProxySQL uses the right test server certificate again
+  [ "$status" -eq 0 ]
+
+  # --------------------------------
+  # Node certificates signed by the right CA, but issued for another host name
+  echo "$LINENO : proxysql-admin --disable ${identity_options[*]}" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable "${identity_options[@]}"
+  echo "$output" >& 2
+  # --disable works with VERIFY_IDENTITY
+  [ "$status" -eq 0 ]
+
+  run install_pxc_test_certs "$tmp_dir" wrong-host "${nodes[@]}"
+  echo "$output" >& 2
+  # The nodes now use the wrong-host certificate
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --enable ${identity_options[*]} (wrong host name)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable "${identity_options[@]}" <<< 'n'
+  echo "$output" >& 2
+  # --enable fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the node certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+  # The hint mentions the host name check
+  [[ "$output" =~ issued.for.the.hostname.used.for.the.connection ]]
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --is-enabled
+  echo "$output" >& 2
+  # Nothing was configured in ProxySQL by the failed --enable
+  [ "$status" -ne 0 ]
+
+  echo "$LINENO : proxysql-admin --enable --cluster-ssl-mode=VERIFY_CA (wrong host name)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --enable \
+          --cluster-ssl-mode=VERIFY_CA --cluster-ssl-ca="$test_ca" \
+          --proxysql-ssl-mode=VERIFY_IDENTITY --proxysql-ssl-ca="$test_ca" <<< 'n'
+  echo "$output" >& 2
+  # VERIFY_CA does not check the host name, so the same certificates are accepted
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : proxysql-admin --disable" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --disable
+  echo "$output" >& 2
+  # --disable works
+  [ "$status" -eq 0 ]
+
+  # --------------------------------
+  run restore_test_server_certs
+  echo "$output" >& 2
+  # The nodes and ProxySQL use their original certificates again
+  [ "$status" -eq 0 ]
+  # The test certificate directory was removed
+  [ ! -d "$tmp_dir" ]
+
+  restore_proxysql_have_ssl "$have_ssl"
 }
 
 # Test proxysql-login-file

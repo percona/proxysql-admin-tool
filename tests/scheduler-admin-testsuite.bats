@@ -1142,3 +1142,114 @@ sudo sed -i "0,/^[ \t]*maxNumWriters[ \t]*=.*$/s|^[ \t]*maxNumWriters[ \t]*=.*$|
   # Reset
   run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --update-cluster --remove-all-servers
 }
+
+# Server certificate verification for the connections made by the script
+@test "test clusterSslCa and clientSslCa ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ client_ssl ]] && skip;
+
+  # All the nodes of a test cluster use the certificates of the first node
+  local cluster_ca="$PXC_BASEDIR/${WSREP_CLUSTER_NAME}1/ca.pem"
+  local proxysql_ca="$PROXYSQL_DATADIR/proxysql-ca.pem"
+  local tmp_dir unrelated_ca have_ssl
+  local config_file bad_cluster_config bad_proxysql_config
+
+  tmp_dir=$(mktemp -d "$WORKDIR/client_ssl.XXXXXX")
+  unrelated_ca=$(create_unrelated_ca "$tmp_dir")
+  echo "$LINENO : cluster CA: $cluster_ca  ProxySQL CA: $proxysql_ca  unrelated CA: $unrelated_ca" >&2
+  # The cluster CA file exists and can be read
+  [ -r "$cluster_ca" ]
+  # The ProxySQL CA file exists and can be read
+  [ -r "$proxysql_ca" ]
+  # The unrelated CA was created
+  [ -n "$unrelated_ca" ]
+
+  # The verified operations use $WORKDIR/testsuite.toml itself: --enable
+  # registers the config file with ProxySQL, and pxc_scheduler_handler (run by
+  # ProxySQL, not as root) keeps reading it after this test.
+  # The keys are removed again at the end of the test.
+  config_file="$WORKDIR/testsuite.toml"
+  cp "$config_file" "$tmp_dir/testsuite.toml.orig"
+
+  # These are only used by commands that fail before anything is configured.
+  # They set only the CA (clusterSslCa, clientSslCa): the mode defaults to VERIFY_CA.
+  bad_cluster_config="$tmp_dir/bad-cluster.toml"
+  sed -e "/^\[proxysql\]/a clientSslMode=\"VERIFY_CA\"\nclientSslCa=\"$proxysql_ca\"" \
+      -e "/^\[setup\]/a clusterSslCa=\"$unrelated_ca\"" \
+      $WORKDIR/testsuite.toml > "$bad_cluster_config"
+  bad_proxysql_config="$tmp_dir/bad-proxysql.toml"
+  sed -e "/^\[proxysql\]/a clientSslCa=\"$unrelated_ca\"" \
+      $WORKDIR/testsuite.toml > "$bad_proxysql_config"
+
+  # ProxySQL must accept SSL connections on the admin interface
+  have_ssl=$(enable_proxysql_have_ssl)
+  echo "$LINENO : previous mysql-have_ssl: $have_ssl" >&2
+  # The previous mysql-have_ssl value was read (needed to restore it at the end)
+  [ -n "$have_ssl" ]
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --disable
+  echo "$output" >&2
+  # Start from a cluster that is not configured in ProxySQL
+  [ "$status" -eq 0 ]
+
+  # A CA that did not sign the cluster certificates: fails before
+  # anything is configured
+  echo "$LINENO : percona-scheduler-admin --enable (unrelated cluster CA)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$bad_cluster_config" --enable <<< 'n'
+  echo "$output" >&2
+  # --enable fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the cluster certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+  # The hint shows that clusterSslCa alone enabled VERIFY_CA
+  [[ "$output" =~ Server.certificate.verification.is.enabled.\(VERIFY_CA\) ]]
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --is-enabled
+  echo "$output" >&2
+  # Nothing was configured in ProxySQL by the failed --enable
+  [ "$status" -ne 0 ]
+
+  # The right CAs: the operations succeed.
+  # Both the mode and the CA are set explicitly, for the cluster and ProxySQL.
+  sed -i -e "/^\[proxysql\]/a clientSslMode=\"VERIFY_CA\"\nclientSslCa=\"$proxysql_ca\"" \
+         -e "/^\[setup\]/a clusterSslMode=\"VERIFY_CA\"\nclusterSslCa=\"$cluster_ca\"" \
+         "$config_file"
+
+  echo "$LINENO : percona-scheduler-admin --enable (verified)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --enable <<< 'n'
+  echo "$output" >&2
+  # --enable works with verification enabled (and pxc_scheduler_handler
+  # accepts the new keys in the config file)
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO : percona-scheduler-admin --update-cluster (verified)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --update-cluster
+  echo "$output" >&2
+  # --update-cluster works with verification enabled
+  [ "$status" -eq 0 ]
+  # No node was skipped (--update-cluster exits with 0 even if it cannot connect to a node)
+  [[ ! "$output" =~ ERROR ]]
+
+  echo "$LINENO : percona-scheduler-admin --is-enabled (verified)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --is-enabled
+  echo "$output" >&2
+  # The cluster is configured in ProxySQL
+  [ "$status" -eq 0 ]
+
+  # A CA that did not sign the ProxySQL certificate
+  echo "$LINENO : percona-scheduler-admin --is-enabled (unrelated ProxySQL CA)" >&2
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$bad_proxysql_config" --is-enabled
+  echo "$output" >&2
+  # percona-scheduler-admin fails
+  [ "$status" -eq 1 ]
+  # The mysql client refused the ProxySQL certificate
+  [[ "$output" =~ certificate.verify.failed ]]
+  # The hint shows that clientSslCa alone enabled VERIFY_CA
+  [[ "$output" =~ Server.certificate.verification.is.enabled.\(VERIFY_CA\) ]]
+  # The hint for ProxySQL also mentions its SSL settings
+  [[ "$output" =~ ProxySQL.accepts.SSL.connections ]]
+
+  # Remove the keys again (keeps the file's owner and permissions)
+  cat "$tmp_dir/testsuite.toml.orig" > "$config_file"
+  restore_proxysql_have_ssl "$have_ssl"
+  rm -rf "$tmp_dir"
+}

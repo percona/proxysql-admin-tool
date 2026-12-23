@@ -10,11 +10,14 @@
 help() {
 cat << EOF
 Usage:
-  ./setup_workdir.sh /path/where/the/workdir/should/be/created skip_download
+  ./setup_workdir.sh /path/where/the/workdir/should/be/created [skip_download] [pxc_version]
+    skip_download : 1 to skip the download of PXC (default: 0)
+    pxc_version   : the PXC version to download: 8.0, 8.4, 9.6 or 9.7 (default: 8.4)
   eg.
   1) ./setup_workdir.sh ~/workdir1 1 => skips the download of PXC
   2) ./setup_workdir.sh /tmp/workdir2 0
   3) ./setup_workdir.sh workdir3
+  4) ./setup_workdir.sh ~/workdir4 0 8.0 => downloads PXC 8.0
 
 
 Note: The script will exit if there exists a directory by the same name
@@ -52,6 +55,18 @@ if [[ $# -eq 0 ]]; then
   exit 1
 fi
 
+# The PXC version (optional third argument), checked before anything is installed
+VERSION=${3:-8.4}
+case "$VERSION" in
+  8.0|8.4|9.6|9.7)
+    ;;
+  *)
+    echo "Invalid PXC version: '$VERSION'. Please use one of: 8.0, 8.4, 9.6, 9.7"
+    help
+    exit 1
+    ;;
+esac
+
 # Check if Proxysql is installed
 echo "Looking for proxysql package installed on the machine"
 if [[ ! -e $(which proxysql) ]];then
@@ -84,7 +99,6 @@ fi
 WORKDIR=$1
 SKIP_DOWNLOAD=$2
 SKIP_DOWNLOAD=${SKIP_DOWNLOAD:=0}
-VERSION="8.4"
 
 
 # Fetch PXC versions
@@ -103,6 +117,11 @@ elif [[ $VERSION == "9.6" ]]; then
     grep 'Percona-XtraDB-Cluster-9.6' | tail -n1 | cut -d '/' -f3 | cut -d '-' -f4)
     VERSION_SUFFIX=$(git ls-remote --refs --sort='version:refname' --tags https://github.com/percona/percona-xtradb-cluster | \
     grep 'Percona-XtraDB-Cluster-9.6' | tail -n1 | cut -d '/' -f3 | cut -d '-' -f5)
+elif [[ $VERSION == "9.7" ]]; then
+    LATEST_VERSION=$(git ls-remote --refs --sort='version:refname' --tags https://github.com/percona/percona-xtradb-cluster | \
+    grep 'Percona-XtraDB-Cluster-9.7' | tail -n1 | cut -d '/' -f3 | cut -d '-' -f4)
+    VERSION_SUFFIX=$(git ls-remote --refs --sort='version:refname' --tags https://github.com/percona/percona-xtradb-cluster | \
+    grep 'Percona-XtraDB-Cluster-9.7' | tail -n1 | cut -d '/' -f3 | cut -d '-' -f5)
 fi
 
 if [ -d "$WORKDIR" ]; then
@@ -141,7 +160,7 @@ fi
 echo "Creating Symbolic links"
 ln -s "$PROXYSQL" "$WORKDIR"/proxysql-2.0/usr/bin
 ln -s "$PROXYSQL_ADMIN_BASEDIR"/proxysql-admin.cnf "$WORKDIR"/proxysql-2.0/etc
-for file in proxysql-admin proxysql-common proxysql-admin-common percona-scheduler-admin proxysql-login-file pxc_scheduler_handler
+for file in proxysql-admin proxysql-common proxysql-admin-common percona-scheduler-admin proxysql-login-file proxysql-status pxc_scheduler_handler
 do
   ln -s "$PROXYSQL_ADMIN_BASEDIR"/$file "$WORKDIR"
 done;
@@ -163,7 +182,7 @@ if [[ ! $SKIP_DOWNLOAD -eq 1 ]];then
   elif [[ $VERSION == "9.6" ]]; then
     wget -O $WORKDIR/Percona-XtraDB-Cluster_${LATEST_VERSION}_Linux.x86_64.glibc2.35-minimal.tar.gz http://downloads.percona.com/downloads/TESTING/pxc-9.6.0/Percona-XtraDB-Cluster_9.6.0-1.1_Linux.x86_64.glibc2.35-minimal.tar.gz
   elif [[ $VERSION == "9.7" ]]; then
-    echo "Skipping download"
+    wget -O $WORKDIR/Percona-XtraDB-Cluster_${LATEST_VERSION}_Linux.x86_64.glibc2.35-minimal.tar.gz http://downloads.percona.com/downloads/Percona-XtraDB-Cluster-97/Percona-XtraDB-Cluster-${LATEST_VERSION}/binary/tarball/Percona-XtraDB-Cluster_${LATEST_VERSION}-${VERSION_SUFFIX}_Linux.x86_64.glibc2.35-minimal.tar.gz
   fi
   echo "...Successful"
 fi

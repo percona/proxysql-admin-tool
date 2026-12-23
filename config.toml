@@ -73,6 +73,15 @@ clustered = false
 lockfilepath ="/var/run/pxc_scheduler_handler"
 respectManualOfflineSoft=false
 
+# Verify the ProxySQL server certificate for the connections made by
+# percona-scheduler-admin. Values: "VERIFY_CA" or "VERIFY_IDENTITY".
+# clientSslCa is the CA certificate file (required with clientSslMode),
+# for example the proxysql-ca.pem file in the ProxySQL datadir.
+# ProxySQL must accept SSL connections on the admin interface
+# (mysql-have_ssl=true).
+#clientSslMode="VERIFY_CA"
+#clientSslCa="/var/lib/proxysql/proxysql-ca.pem"
+
 
 
 #== global ======================================================
@@ -146,7 +155,27 @@ clusterUser="admin"
 clusterUserPassword="admin"
 
 # --------------------------------
+# Verify the cluster node server certificates for the connections made by
+# percona-scheduler-admin. Values: "VERIFY_CA" or "VERIFY_IDENTITY".
+# clusterSslCa is the CA certificate file that signed the node certificates
+# (required with clusterSslMode), for example a copy of ca.pem from a
+# node's datadir. VERIFY_IDENTITY also requires that the node certificates
+# are issued for the node addresses (as reported by wsrep_incoming_addresses).
+#
+#clusterSslMode="VERIFY_CA"
+#clusterSslCa="/path/to/cluster/ca.pem"
+
+# --------------------------------
+# If set to 1 (default), percona-scheduler-admin prints a warning when the
+# server certificates are not verified (clusterSslMode or the [proxysql]
+# clientSslMode not set). Set to 0 to hide the warning.
+#
+#clientSslWarning=1
+
+# --------------------------------
 # ProxySQL will use SSL to connect to the backend servers
+# (this does not affect the connections made by percona-scheduler-admin,
+# see clusterSslMode and clientSslMode)
 #
 useSSL=0
 

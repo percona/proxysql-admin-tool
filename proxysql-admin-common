@@ -58,6 +58,9 @@
 #         This will not show the output of the query when DEBUG is set.
 #         Used to stop the display of sensitve information (such as passwords)
 #         from being displayed when debugging.
+#       "proxysql_connection"
+#         The server is the ProxySQL admin interface: the PROXYSQL_SSL_*
+#         settings are used.  Otherwise the CLUSTER_SSL_* settings are used.
 #
 function exec_sql() {
   local lineno=$1
@@ -72,6 +75,7 @@ function exec_sql() {
   local retoutput
   local auth_option=""
   local defaults=""
+  local ssl_options=""
 
   if [[ $# -ge 7 ]]; then
     args=$7
@@ -84,13 +88,20 @@ function exec_sql() {
   debug "$lineno" "exec_sql : $user@$hostname:$port ==> $query"
   auth_option="default-auth=${AUTH_PLUGIN}"
 
-  defaults=$(printf '[client]\nuser=%s\npassword="%s"\nhost=%s\nport=%s\nconnect-timeout=%s\n%s' \
+  if [[ " $more_options " =~ [[:space:]]proxysql_connection[[:space:]] ]]; then
+    ssl_options=$(get_client_ssl_options "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA")
+  else
+    ssl_options=$(get_client_ssl_options "$CLUSTER_SSL_MODE" "$CLUSTER_SSL_CA")
+  fi
+
+  defaults=$(printf '[client]\nuser=%s\npassword="%s"\nhost=%s\nport=%s\nconnect-timeout=%s\n%s%s' \
     "${user}" \
     "${password}" \
     "${hostname}" \
     "${port}" \
     "${TIMEOUT}" \
-    "${auth_option}"
+    "${auth_option}" \
+    "${ssl_options}"
   )
 
   # shellcheck disable=SC2086
@@ -167,7 +178,7 @@ function proxysql_exec() {
 
   exec_sql "$lineno" "$PROXYSQL_USERNAME" "$PROXYSQL_PASSWORD" \
            "$PROXYSQL_HOSTNAME" "$PROXYSQL_PORT" \
-           "$query" "$args" "$more_options"
+           "$query" "$args" "$more_options proxysql_connection"
 
   return $?
 }

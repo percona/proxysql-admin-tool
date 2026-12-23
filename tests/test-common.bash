@@ -518,3 +518,204 @@ function find_openssl_binary()
   printf "%s" "${openssl_executable}"
   return 0
 }
+
+# Creates a self-signed CA certificate that did not sign any of the
+# server certificates (used to check that verification fails)
+#
+# Arguments:
+#   1: the directory for the CA files
+#
+# Outputs:
+#   The path to the CA certificate file
+#
+function create_unrelated_ca() {
+  local dir=$1
+  local openssl_binary
+
+  openssl_binary=$(find_openssl_binary "$LINENO") || return 1
+  "$openssl_binary" req -x509 -newkey rsa:2048 -nodes -days 1 \
+      -subj "/CN=proxysql_admin_unrelated_test_ca" \
+      -keyout "$dir/unrelated-ca-key.pem" -out "$dir/unrelated-ca.pem" >/dev/null 2>&1 || return 1
+  printf "%s" "$dir/unrelated-ca.pem"
+}
+
+# Makes sure that ProxySQL accepts SSL connections (on the admin interface)
+#
+# Outputs:
+#   The previous value of mysql-have_ssl (to be passed to restore_proxysql_have_ssl)
+#
+function enable_proxysql_have_ssl() {
+  local have_ssl
+
+  have_ssl=$(proxysql_exec "SELECT variable_value FROM global_variables WHERE variable_name='mysql-have_ssl'") || return 1
+  proxysql_exec "SET mysql-have_ssl='true'; LOAD MYSQL VARIABLES TO RUNTIME" || return 1
+  printf "%s" "$have_ssl"
+}
+
+# Restores the value of mysql-have_ssl
+#
+# Arguments:
+#   1: the value returned by enable_proxysql_have_ssl
+#
+function restore_proxysql_have_ssl() {
+  local have_ssl=$1
+
+  [[ -z $have_ssl ]] && return 0
+  proxysql_exec "SET mysql-have_ssl='$have_ssl'; LOAD MYSQL VARIABLES TO RUNTIME"
+}
+
+# Records the directory of the test server certificates while they are
+# installed, so that restore_test_server_certs can run from teardown
+# after a failed test.
+# (-g: bats loads this file from inside a function)
+declare -g  TEST_SERVER_CERTS_STATE="$WORKDIR/client_ssl_test_certs.state"
+
+# Creates a test CA and two server certificates signed by it:
+#   server-cert.pem / server-key.pem
+#     issued for the host names used by the tests: localhost, 127.0.0.1,
+#     ::1, CLUSTER_HOSTNAME and PROXYSQL_HOSTNAME
+#   wrong-host-cert.pem / wrong-host-key.pem
+#     issued for a host name that is never used (wrong-host.invalid)
+# The files are given to the owner of $WORKDIR (the user that runs the
+# PXC nodes and ProxySQL), so that the servers can read them.
+#
+# Arguments:
+#   1: the directory for the certificate files
+#
+function create_test_server_certs() {
+  local dir=$1
+  local openssl_binary host sans=""
+  local -A seen=()
+
+  openssl_binary=$(find_openssl_binary "$LINENO") || return 1
+
+  for host in localhost 127.0.0.1 ::1 "$CLUSTER_HOSTNAME" "$PROXYSQL_HOSTNAME"; do
+    [[ -z $host || -n ${seen[$host]+x} ]] && continue
+    seen[$host]=1
+    if [[ $host =~ ^[0-9.]+$ || $host == *:* ]]; then
+      sans+="${sans:+,}IP:$host"
+    else
+      sans+="${sans:+,}DNS:$host"
+    fi
+  done
+
+  "$openssl_binary" req -x509 -newkey rsa:2048 -nodes -days 1 \
+      -subj "/CN=proxysql_admin_test_ca" \
+      -keyout "$dir/ca-key.pem" -out "$dir/ca.pem" >/dev/null 2>&1 || return 1
+
+  printf 'subjectAltName=%s\nbasicConstraints=CA:FALSE\n' "$sans" > "$dir/server.ext"
+  printf 'subjectAltName=DNS:wrong-host.invalid\nbasicConstraints=CA:FALSE\n' > "$dir/wrong-host.ext"
+
+  local name
+  for name in server wrong-host; do
+    "$openssl_binary" req -newkey rsa:2048 -nodes -subj "/CN=proxysql_admin_test_$name" \
+        -keyout "$dir/$name-key.pem" -out "$dir/$name.csr" >/dev/null 2>&1 || return 1
+    "$openssl_binary" x509 -req -in "$dir/$name.csr" -days 1 \
+        -CA "$dir/ca.pem" -CAkey "$dir/ca-key.pem" -CAcreateserial \
+        -extfile "$dir/$name.ext" -out "$dir/$name-cert.pem" >/dev/null 2>&1 || return 1
+  done
+
+  chmod 600 "$dir"/*-key.pem
+  chown -R "$(stat -c '%u:%g' "$WORKDIR")" "$dir"
+}
+
+# Makes PXC nodes use a test server certificate for client connections
+# (SET GLOBAL ssl_ca/ssl_cert/ssl_key + ALTER INSTANCE RELOAD TLS).
+# The cluster traffic keeps using the certificates loaded at startup.
+# The original settings are saved the first time (see restore_test_server_certs).
+#
+# Arguments:
+#   1: the directory from create_test_server_certs
+#   2: the certificate name: server or wrong-host
+#   3..: the node ports
+#
+function install_pxc_test_certs() {
+  local dir=$1
+  local name=$2
+  local port
+  shift 2
+
+  printf "%s" "$dir" > "$TEST_SERVER_CERTS_STATE" || return 1
+  for port in "$@"; do
+    if ! grep -q "^$port " "$dir/pxc-original" 2>/dev/null; then
+      mysql_exec "$HOST_IP" "$port" "SELECT CONCAT_WS(' ', @@port, @@ssl_ca, @@ssl_cert, @@ssl_key)" >> "$dir/pxc-original" || return 1
+      echo >> "$dir/pxc-original"
+    fi
+    mysql_exec "$HOST_IP" "$port" "SET GLOBAL ssl_ca='$dir/ca.pem';
+                                   SET GLOBAL ssl_cert='$dir/$name-cert.pem';
+                                   SET GLOBAL ssl_key='$dir/$name-key.pem';
+                                   ALTER INSTANCE RELOAD TLS" || return 1
+  done
+}
+
+# Makes ProxySQL use a test server certificate: replaces the files in the
+# ProxySQL datadir (proxysql-ca.pem is replaced with the test CA) and runs
+# PROXYSQL RELOAD TLS.
+# The original files are saved the first time (see restore_test_server_certs).
+#
+# Arguments:
+#   1: the directory from create_test_server_certs
+#   2: the certificate name: server or wrong-host
+#
+function install_proxysql_test_certs() {
+  local dir=$1
+  local name=$2
+  local file
+
+  printf "%s" "$dir" > "$TEST_SERVER_CERTS_STATE" || return 1
+  if [[ ! -d $dir/proxysql-original ]]; then
+    mkdir "$dir/proxysql-original" || return 1
+    for file in proxysql-ca.pem proxysql-cert.pem proxysql-key.pem; do
+      cp -p "$PROXYSQL_DATADIR/$file" "$dir/proxysql-original/" || return 1
+    done
+  fi
+
+  # cat keeps the owner and permissions of the files in the datadir
+  cat "$dir/ca.pem" > "$PROXYSQL_DATADIR/proxysql-ca.pem" || return 1
+  cat "$dir/$name-cert.pem" > "$PROXYSQL_DATADIR/proxysql-cert.pem" || return 1
+  cat "$dir/$name-key.pem" > "$PROXYSQL_DATADIR/proxysql-key.pem" || return 1
+  proxysql_exec "PROXYSQL RELOAD TLS" >/dev/null
+}
+
+# Restores the certificates replaced by install_pxc_test_certs and
+# install_proxysql_test_certs, and removes the test certificate directory.
+# Does nothing if no test certificates are installed (safe to call from
+# teardown).
+#
+# Returns:
+#   0 if everything was restored (or nothing was installed)
+#   1 otherwise
+#
+function restore_test_server_certs() {
+  local dir port ssl_ca ssl_cert ssl_key file current
+  local rc=0
+
+  [[ -n $TEST_SERVER_CERTS_STATE ]] || return 1
+  [[ -f $TEST_SERVER_CERTS_STATE ]] || return 0
+  dir=$(cat "$TEST_SERVER_CERTS_STATE")
+
+  if [[ -f $dir/pxc-original ]]; then
+    while read -r port ssl_ca ssl_cert ssl_key; do
+      [[ -z $port ]] && continue
+      mysql_exec "$HOST_IP" "$port" "SET GLOBAL ssl_ca='$ssl_ca';
+                                     SET GLOBAL ssl_cert='$ssl_cert';
+                                     SET GLOBAL ssl_key='$ssl_key';
+                                     ALTER INSTANCE RELOAD TLS" || rc=1
+      current=$(mysql_exec "$HOST_IP" "$port" "SELECT @@ssl_cert")
+      [[ $current == "$ssl_cert" ]] || rc=1
+    done < "$dir/pxc-original"
+  fi
+
+  if [[ -d $dir/proxysql-original ]]; then
+    for file in proxysql-ca.pem proxysql-cert.pem proxysql-key.pem; do
+      cat "$dir/proxysql-original/$file" > "$PROXYSQL_DATADIR/$file" || rc=1
+    done
+    proxysql_exec "PROXYSQL RELOAD TLS" >/dev/null || rc=1
+  fi
+
+  if [[ $rc -eq 0 ]]; then
+    rm -rf "$dir"
+    rm -f "$TEST_SERVER_CERTS_STATE"
+  fi
+  return $rc
+}
