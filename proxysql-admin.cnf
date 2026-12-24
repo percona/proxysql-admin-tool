@@ -15,6 +15,16 @@ export PROXYSQL_PASSWORD='admin'
 export PROXYSQL_HOSTNAME='localhost'
 export PROXYSQL_PORT='6032'
 
+# Verify the ProxySQL server certificate for the connections made by
+# the scripts. Values: 'VERIFY_CA' or 'VERIFY_IDENTITY'.
+# PROXYSQL_SSL_CA is the CA certificate file. If it is not set and
+# PROXYSQL_HOSTNAME is local, <PROXYSQL_DATADIR>/proxysql-ca.pem is used.
+# ProxySQL must accept SSL connections on the admin interface
+# (mysql-have_ssl=true).
+#
+#export PROXYSQL_SSL_MODE='VERIFY_CA'
+#export PROXYSQL_SSL_CA='/var/lib/proxysql/proxysql-ca.pem'
+
 # --------------------------------
 # PXC admin credentials for connecting to pxc-cluster-node.
 #
@@ -22,6 +32,22 @@ export CLUSTER_USERNAME='admin'
 export CLUSTER_PASSWORD='admin'
 export CLUSTER_HOSTNAME='localhost'
 export CLUSTER_PORT='3306'
+
+# Verify the cluster node server certificates for the connections made by
+# the scripts. Values: 'VERIFY_CA' or 'VERIFY_IDENTITY'.
+# CLUSTER_SSL_CA is the CA certificate file that signed the node
+# certificates (for example a copy of ca.pem from a node's datadir).
+# VERIFY_IDENTITY also requires that the node certificates are issued for
+# the node addresses (as reported by wsrep_incoming_addresses).
+#
+#export CLUSTER_SSL_MODE='VERIFY_CA'
+#export CLUSTER_SSL_CA='/path/to/cluster/ca.pem'
+
+# If set to 'yes' (default), the scripts print a warning when the server
+# certificates are not verified (CLUSTER_SSL_MODE or PROXYSQL_SSL_MODE
+# not set). Set to 'no' to hide the warning.
+#
+#export CLIENT_SSL_WARNING='yes'
 
 # --------------------------------
 # proxysql monitoring user. proxysql admin script will create
@@ -62,6 +88,8 @@ export MAX_TRANSACTIONS_BEHIND=100
 
 # --------------------------------
 # Connections to the backend servers (from ProxySQL) will use SSL
+# (this does not affect the connections made by the scripts, see
+# CLUSTER_SSL_MODE and PROXYSQL_SSL_MODE)
 #
 export USE_SSL='no'
 

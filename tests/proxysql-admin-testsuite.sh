@@ -849,6 +849,14 @@ sudo cp $PROXYSQL_BASE/etc/proxysql-admin.cnf /etc/proxysql-admin.cnf
 sudo chown $OS_USER:$OS_USER /etc/proxysql-admin.cnf
 sudo sed -i "s|\/var\/lib\/proxysql|$PROXYSQL_DATADIR|" /etc/proxysql-admin.cnf
 
+# Hide the warning about server certificates that are not verified
+# (it would change the output checked by the tests; the client_ssl
+# tests check the warning with their own configuration)
+echo "export CLIENT_SSL_WARNING='no'" | sudo tee -a /etc/proxysql-admin.cnf > /dev/null
+if [[ -f "$WORKDIR/testsuite.toml" ]] && ! grep -q '^[[:space:]]*clientSslWarning' "$WORKDIR/testsuite.toml"; then
+  sudo sed -i '/^\[setup\]/a clientSslWarning=0' "$WORKDIR/testsuite.toml"
+fi
+
 if [[ ! -e $(sudo which bats 2> /dev/null) ]] ;then
   pushd $ROOT_FS
   git clone https://github.com/sstephenson/bats

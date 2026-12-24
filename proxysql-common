@@ -75,6 +75,20 @@ declare    CLUSTER_APP_PASSWORD=""
 declare    MONITOR_USERNAME=""
 declare    MONITOR_PASSWORD=""
 
+# Server certificate verification for the connections made by the scripts
+# (to the cluster nodes and to the ProxySQL admin interface).
+#   *_SSL_MODE : VERIFY_CA or VERIFY_IDENTITY
+#   *_SSL_CA   : path to the CA certificate file
+# If neither is set, the mysql client defaults are used.
+declare    CLUSTER_SSL_MODE=""
+declare    CLUSTER_SSL_CA=""
+declare    PROXYSQL_SSL_MODE=""
+declare    PROXYSQL_SSL_CA=""
+
+# If set to 'yes', a warning is printed when the server certificates
+# are not verified (see above)
+declare    CLIENT_SSL_WARNING="yes"
+
 #-------------------------------------------------------------------------------
 #
 # Step 3 : Helper functions
@@ -198,6 +212,202 @@ function check_permission() {
     fi
     exit 1
   fi
+}
+
+
+# Checks if a host name refers to the local host (loopback)
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: the host name or IP address
+#
+# Returns:
+#   0 if the host is localhost, 127.0.0.1 or ::1
+#   1 otherwise
+#
+function is_loopback_host() {
+  case "$1" in
+    localhost|127.0.0.1|::1)
+      return 0
+      ;;
+  esac
+  return 1
+}
+
+#
+# Checks that a command-line option has a value
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: the line number
+#   2: the option name
+#   3: the option value
+#
+# Returns:
+#   0 if the value is not empty
+#   1 otherwise (prints an error)
+#
+function check_option_not_empty() {
+  if [[ -z $3 ]]; then
+    error "$1" "The $2 option cannot be empty"
+    return 1
+  fi
+  return 0
+}
+
+
+# Checks the server certificate verification settings for one type
+# of connection and writes out the mode to be used.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: lineno
+#   2: the mode (may be empty)
+#   3: the path to the CA certificate file (may be empty)
+#   4: the name of the mode setting (used in error messages)
+#   5: the name of the CA setting (used in error messages)
+#
+# Outputs:
+#   The mode to be used (in uppercase):
+#     empty if neither the mode nor the CA is set
+#     VERIFY_CA if only the CA is set
+#
+# Returns:
+#   0 if the settings are valid
+#   1 otherwise (an error message is printed)
+#
+function get_client_ssl_mode() {
+  local lineno=$1
+  local mode=${2^^}
+  local ca=$3
+  local mode_setting=$4
+  local ca_setting=$5
+
+  if [[ -z $mode && -z $ca ]]; then
+    return 0
+  fi
+
+  if [[ -z $mode ]]; then
+    mode="VERIFY_CA"
+  fi
+
+  if [[ $mode != "VERIFY_CA" && $mode != "VERIFY_IDENTITY" ]]; then
+    error "$lineno" "Invalid $mode_setting value: '$2'" \
+                    "\n-- Please use one of these values: 'VERIFY_CA', 'VERIFY_IDENTITY'"
+    return 1
+  fi
+
+  if [[ -z $ca ]]; then
+    error "$lineno" "$mode_setting is set but $ca_setting is not set"
+    return 1
+  fi
+
+  # The path is written into a generated option file for the mysql client
+  if [[ $ca == *[$'\n'\\\"]* ]]; then
+    error "$lineno" "The $ca_setting path cannot contain newlines, backslashes or double quotes"
+    return 1
+  fi
+
+  if [[ ! -f $ca ]]; then
+    error "$lineno" "Could not find the $ca_setting file: $ca"
+    return 1
+  fi
+
+  if [[ ! -r $ca ]]; then
+    error "$lineno" "You do not have READ permission for: $ca"
+    return 1
+  fi
+
+  printf "%s" "$mode"
+  return 0
+}
+
+
+# Writes out the mysql client option file lines for the server
+# certificate verification settings.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: the mode (VERIFY_CA, VERIFY_IDENTITY or empty)
+#   2: the path to the CA certificate file
+#
+# Outputs:
+#   The option lines, each one starting with a newline.
+#   Nothing if the mode is empty.
+#
+function get_client_ssl_options() {
+  local mode=$1
+  local ca=$2
+
+  if [[ -n $mode ]]; then
+    printf '\nssl-mode=%s\nssl-ca="%s"' "$mode" "$ca"
+  fi
+}
+
+
+# Writes out a hint about the server certificate verification settings,
+# to be added to the message of a failed connection check.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: the server type ("ProxySQL" or "cluster")
+#   2: the mode (VERIFY_CA or VERIFY_IDENTITY)
+#   3: the path to the CA certificate file
+#
+# Outputs:
+#   The hint, using '\n' (backslash, n) as the line separator,
+#   as expected by error() and check_cmd()
+#
+function get_client_ssl_hint() {
+  local server_type=$1
+  local mode=$2
+  local ca=$3
+  local hint
+
+  hint="\n-- Server certificate verification is enabled ($mode) with the CA file: $ca"
+  hint+="\n-- Please check that the server certificate is signed by this CA"
+  if [[ $mode == "VERIFY_IDENTITY" ]]; then
+    hint+="\n-- and that it is issued for the hostname used for the connection"
+  fi
+  if [[ $server_type == "ProxySQL" ]]; then
+    hint+="\n-- and that ProxySQL accepts SSL connections"
+    hint+=" (mysql-have_ssl=true or mysql-default_authentication_plugin=caching_sha2_password)"
+  fi
+  printf "%s" "$hint"
+}
+
+
+# Prints a warning that the server certificates are not verified
+# for some of the connections made by the script.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: lineno
+#   2: the servers that are not verified (for example "ProxySQL")
+#   3: the settings that enable the verification
+#   4: the setting that hides this warning
+#
+function warn_client_ssl_not_verified() {
+  local lineno=$1
+  local servers=$2
+  local enable_settings=$3
+  local hide_setting=$4
+
+  warning "$lineno" "The server certificate is not verified for the connections to: $servers" \
+                    "\n-- To verify it, use: $enable_settings" \
+                    "\n-- To hide this warning, set $hide_setting"
 }
 
 

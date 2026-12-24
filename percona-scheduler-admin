@@ -245,6 +245,17 @@ options by themselves or with an incorrect option causes an error.
                                      If left unspecified, the cluster node is then used as the write node.
                                      This only applies when 'mode=singlewrite' is used.
 
+Verification of the server certificates for the connections made by this script
+is set in the configuration file (see the comments in config.toml):
+
+  [proxysql] clientSslMode, clientSslCa   For the connections to ProxySQL.
+  [setup] clusterSslMode, clusterSslCa    For the connections to the cluster nodes.
+                                          Mode: VERIFY_CA or VERIFY_IDENTITY
+                                          (default: VERIFY_CA if only the CA is set,
+                                          otherwise the server certificates are not verified).
+  [setup] clientSslWarning                Set to 0 to hide the warning printed when the
+                                          server certificates are not verified (default: 1).
+
 EOF
 }
 
@@ -346,6 +357,9 @@ function read_from_config_file()
 #         This will not show the output of the query when DEBUG is set.
 #         Used to stop the display of sensitve information (such as passwords)
 #         from being displayed when debugging.
+#       "proxysql_connection"
+#         The server is the ProxySQL admin interface: the PROXYSQL_SSL_*
+#         settings are used.  Otherwise the CLUSTER_SSL_* settings are used.
 #
 function exec_sql() {
   local lineno=$1
@@ -360,6 +374,7 @@ function exec_sql() {
   local retoutput
   local auth_option=""
   local defaults=""
+  local ssl_options=""
 
   if [[ $# -ge 7 ]]; then
     args=$7
@@ -372,13 +387,20 @@ function exec_sql() {
   debug "$lineno" "exec_sql : $user@$hostname:$port ==> $query"
   auth_option="default-auth=${AUTH_PLUGIN}"
 
-  defaults=$(printf '[client]\nuser=%s\npassword="%s"\nhost=%s\nport=%s\nconnect-timeout=%s\n%s' \
+  if [[ " $more_options " =~ [[:space:]]proxysql_connection[[:space:]] ]]; then
+    ssl_options=$(get_client_ssl_options "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA")
+  else
+    ssl_options=$(get_client_ssl_options "$CLUSTER_SSL_MODE" "$CLUSTER_SSL_CA")
+  fi
+
+  defaults=$(printf '[client]\nuser=%s\npassword="%s"\nhost=%s\nport=%s\nconnect-timeout=%s\n%s%s' \
     "${user}" \
     "${password}" \
     "${hostname}" \
     "${port}" \
     "${TIMEOUT}" \
-    "${auth_option}"
+    "${auth_option}" \
+    "${ssl_options}"
   )
 
   if [[ $USE_STDIN_FOR_CREDENTIALS -eq 1 ]]; then
@@ -454,7 +476,7 @@ function proxysql_exec() {
 
   exec_sql "$lineno" "$PROXYSQL_USERNAME" "$PROXYSQL_PASSWORD" \
            "$PROXYSQL_HOSTNAME" "$PROXYSQL_PORT" \
-           "$query" "$args" "$more_options"
+           "$query" "$args" "$more_options proxysql_connection"
 
   return $?
 }
@@ -579,10 +601,16 @@ function monitor_exec() {
 # Exits if we could not connect to the proxysql instance
 #
 function proxysql_connection_check() {
+  local ssl_hint=""
+
+  if [[ -n $PROXYSQL_SSL_MODE ]]; then
+    ssl_hint=$(get_client_ssl_hint "ProxySQL" "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA")
+  fi
   proxysql_exec "$LINENO" "SELECT 1" >/dev/null
   check_cmd $? "$LINENO" "ProxySQL connection check failed."\
                        "\n-- Could not connect to ProxySQL at $PROXYSQL_HOSTNAME:$PROXYSQL_PORT"\
-                       "\n-- Please check the ProxySQL connection parameters and status."
+                       "\n-- Please check the ProxySQL connection parameters and status."\
+                       "${ssl_hint}"
   debug "$LINENO" "ProxySQL connection check succeeded"
 }
 
@@ -599,10 +627,16 @@ function proxysql_connection_check() {
 # Exits if we could not connect to a cluster node
 #
 function cluster_connection_check() {
+  local ssl_hint=""
+
+  if [[ -n $CLUSTER_SSL_MODE ]]; then
+    ssl_hint=$(get_client_ssl_hint "cluster" "$CLUSTER_SSL_MODE" "$CLUSTER_SSL_CA")
+  fi
   mysql_exec "$LINENO" "SELECT @@PORT" >/dev/null
   check_cmd $? "$LINENO" "Server connection check failed."\
                        "\n-- Could not connect to the server at $CLUSTER_HOSTNAME:$CLUSTER_PORT"\
-                       "\n-- Please check the connection parameters and status."
+                       "\n-- Please check the connection parameters and status."\
+                       "${ssl_hint}"
   debug "$LINENO" "server connection check succeeded"
 }
 
@@ -2222,6 +2256,14 @@ function parse_args() {
   CLUSTER_PASSWORD=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "clusterUserPassword" "" 1)
   [[ $? -ne 0 ]] && exit 1
 
+  # Server certificate verification for the connections made by this script
+  # (these are checked further below)
+  PROXYSQL_SSL_MODE=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "proxysql" "clientSslMode" "" 0)
+  PROXYSQL_SSL_CA=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "proxysql" "clientSslCa" "" 0)
+  CLUSTER_SSL_MODE=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "clusterSslMode" "" 0)
+  CLUSTER_SSL_CA=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "clusterSslCa" "" 0)
+  CLIENT_SSL_WARNING=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "clientSslWarning" "1" 0)
+
 
   MONITOR_USERNAME=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "monitorUser" "" 1)
   [[ $? -ne 0 ]] && exit 1
@@ -2604,6 +2646,40 @@ function parse_args() {
   fi
   readonly USE_SSL_OPTION
   readonly SSL_CERTIFICATE_PATH
+
+  # Server certificate verification for the connections made by this script.
+  # (no default CA for ProxySQL, the CA must be set)
+  PROXYSQL_SSL_MODE=$(get_client_ssl_mode "$LINENO" "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA" \
+                        "[proxysql] clientSslMode" "[proxysql] clientSslCa") || exit 1
+  CLUSTER_SSL_MODE=$(get_client_ssl_mode "$LINENO" "$CLUSTER_SSL_MODE" "$CLUSTER_SSL_CA" \
+                        "[setup] clusterSslMode" "[setup] clusterSslCa") || exit 1
+  readonly PROXYSQL_SSL_MODE
+  readonly PROXYSQL_SSL_CA
+  readonly CLUSTER_SSL_MODE
+  readonly CLUSTER_SSL_CA
+
+  if [[ $CLIENT_SSL_WARNING != "0" && $CLIENT_SSL_WARNING != "1" ]]; then
+    error "" "Invalid clientSslWarning option: '$CLIENT_SSL_WARNING'"
+    echo "Please use one of these values: '0','1'"
+    exit 1
+  fi
+  readonly CLIENT_SSL_WARNING
+
+  if [[ $CLIENT_SSL_WARNING -eq 1 ]]; then
+    if [[ -z $PROXYSQL_SSL_MODE && -z $CLUSTER_SSL_MODE ]]; then
+      warn_client_ssl_not_verified "" "ProxySQL, the cluster nodes" \
+        "[proxysql] clientSslMode/clientSslCa, [setup] clusterSslMode/clusterSslCa" \
+        "clientSslWarning=0 in the [setup] section"
+    elif [[ -z $PROXYSQL_SSL_MODE ]]; then
+      warn_client_ssl_not_verified "" "ProxySQL" \
+        "[proxysql] clientSslMode/clientSslCa" \
+        "clientSslWarning=0 in the [setup] section"
+    elif [[ -z $CLUSTER_SSL_MODE ]]; then
+      warn_client_ssl_not_verified "" "the cluster nodes" \
+        "[setup] clusterSslMode/clusterSslCa" \
+        "clientSslWarning=0 in the [setup] section"
+    fi
+  fi
 
 
   # Check the options gathered from the command line

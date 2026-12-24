@@ -157,3 +157,58 @@ PROXYSQL_BASEDIR=$WORKDIR/proxysql-bin
     [ "$status" -eq 1 ]
     [[ "${lines[0]}" =~ ERROR.*Weight.in.--update-write-weight.requires.a.number.* ]]
 }
+
+@test "run percona-scheduler-admin with invalid server certificate verification settings" {
+    local config_file
+    config_file=$(mktemp "$WORKDIR/client_ssl_config.XXXXXX")
+
+    # clientSslMode without clientSslCa (no default CA for the scheduler)
+    sed '/^\[proxysql\]/a clientSslMode="VERIFY_CA"' $WORKDIR/testsuite.toml > "$config_file"
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --is-enabled
+    echo "$output" >&2
+    # A mode without a CA is refused
+    [ "$status" -eq 1 ]
+    # The error names both TOML keys
+    [[ "${lines[0]}" =~ ERROR.*\[proxysql\].clientSslMode.is.set.but.\[proxysql\].clientSslCa.is.not.set ]]
+
+    # Invalid mode (any readable file passes the CA file check)
+    sed "/^\[setup\]/a clusterSslMode=\"REQUIRED\"\nclusterSslCa=\"$config_file\"" $WORKDIR/testsuite.toml > "$config_file.2"
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file.2" --is-enabled
+    echo "$output" >&2
+    # REQUIRED does not verify the certificate, so it is refused
+    [ "$status" -eq 1 ]
+    # The error names the TOML key and the value
+    [[ "${lines[0]}" =~ ERROR.*Invalid.\[setup\].clusterSslMode.*REQUIRED ]]
+
+    # Missing CA file
+    sed "/^\[setup\]/a clusterSslCa=\"$WORKDIR/missing-ca-file.pem\"" $WORKDIR/testsuite.toml > "$config_file"
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --is-enabled
+    echo "$output" >&2
+    rm -f "$config_file" "$config_file.2"
+    # A CA file that does not exist is refused before any connection
+    [ "$status" -eq 1 ]
+    # The error names the TOML key
+    [[ "${lines[0]}" =~ ERROR.*Could.not.find.the.\[setup\].clusterSslCa ]]
+}
+
+@test "run percona-scheduler-admin with clientSslWarning" {
+    local config_file
+    config_file=$(mktemp "$WORKDIR/client_ssl_config.XXXXXX")
+
+    # The warning is printed when the server certificates are not verified
+    sed 's/^[[:space:]]*clientSslWarning[[:space:]]*=.*/clientSslWarning=1/' $WORKDIR/testsuite.toml > "$config_file"
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --is-enabled
+    echo "$output" >&2
+    # Nothing is verified: the warning names both ProxySQL and the cluster nodes
+    [[ "${lines[0]}" =~ WARNING.*not.verified.*ProxySQL,.the.cluster.nodes ]]
+
+    # Invalid value
+    sed 's/^[[:space:]]*clientSslWarning[[:space:]]*=.*/clientSslWarning=2/' $WORKDIR/testsuite.toml > "$config_file"
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --is-enabled
+    echo "$output" >&2
+    rm -f "$config_file"
+    # Only 0 and 1 are accepted
+    [ "$status" -eq 1 ]
+    # The error names the setting
+    [[ "${lines[0]}" =~ ERROR.*Invalid.clientSslWarning ]]
+}

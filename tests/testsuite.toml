@@ -64,6 +64,8 @@ password = "admin"
 clustered = false
 respectManualOfflineSoft=false
 lockfilepath = "/tmp/"
+#clientSslMode="VERIFY_CA"
+#clientSslCa="/path/to/proxysql-ca.pem"
 
 #== global ======================================================
 # The global section are for variables that are not ProxySQL or
@@ -123,6 +125,9 @@ clusterHost="localhost"
 clusterPort=4110
 clusterUser="admin"
 clusterUserPassword="admin"
+#clusterSslMode="VERIFY_CA"
+#clusterSslCa="/path/to/cluster/ca.pem"
+clientSslWarning=0
 
 # --------------------------------
 # ProxySQL will use SSL to connect to the backend servers

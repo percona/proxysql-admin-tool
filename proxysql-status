@@ -49,12 +49,20 @@ declare    LOGIN_PASSWORD_FILE=""
 # are not being used (default)
 declare CREDENTIALS_FROM_CLIENT_CONFIG=0
 
+# Set to 1 if the credentials from /etc/proxysql-admin.cnf are being used
+declare CREDENTIALS_FROM_ADMIN_CONFIG=0
+
 #
 # If set to 1, then calls to MySQL/ProxySQL via the MySQL client
 # will have credentials passed via stdin rather than using bash
 # process substitution.
 #
 declare   USE_STDIN_FOR_CREDENTIALS=0
+
+# Server certificate verification settings from the command line
+# (these override the values from /etc/proxysql-admin.cnf)
+declare   SSL_MODE_OPTION=""
+declare   SSL_CA_OPTION=""
 
 
 function usage() {
@@ -92,6 +100,18 @@ Usage example:
                               credentials to the client (instead of process
                               substitution).
                               (default: process substitution is used)
+    --proxysql-ssl-mode=[VERIFY_CA|VERIFY_IDENTITY]
+                            : Use SSL and verify the ProxySQL server certificate.
+                              (default: PROXYSQL_SSL_MODE from /etc/proxysql-admin.cnf
+                              if that file is used, VERIFY_CA if only a CA is set,
+                              otherwise the server certificate is not verified)
+    --proxysql-ssl-ca=<path>
+                            : The CA certificate file used to verify the ProxySQL
+                              server certificate.
+                              (default: PROXYSQL_SSL_CA from /etc/proxysql-admin.cnf
+                              if that file is used; if the host is local and
+                              PROXYSQL_DATADIR is set there,
+                              <PROXYSQL_DATADIR>/proxysql-ca.pem)
 
   The default is to display all tables and files.
 
@@ -146,12 +166,13 @@ function mysql_exec() {
 
   # shellcheck disable=SC2086
   if [[ $CREDENTIALS_FROM_CLIENT_CONFIG -eq 0 ]]; then
-    defaults=$(printf '[client]\nuser=%s\npassword="%s"\nhost=%s\nport=%s\n%s' \
+    defaults=$(printf '[client]\nuser=%s\npassword="%s"\nhost=%s\nport=%s\n%s%s' \
       "${USER}" \
       "${PASSWORD}" \
       "${HOST}" \
       "${PORT}" \
-      "${auth_option}"
+      "${auth_option}" \
+      "$(get_client_ssl_options "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA")"
     )
 
     if [[ $USE_STDIN_FOR_CREDENTIALS -eq 1 ]]; then
@@ -162,7 +183,11 @@ function mysql_exec() {
       retvalue=$?
     fi
   else
-    retoutput=$(mysql ${args} -e "${query}")
+    # The credentials come from the default MySQL client config (~/.my.cnf),
+    # the SSL settings from the command line (if set)
+    retoutput=$(mysql ${PROXYSQL_SSL_MODE:+"--ssl-mode=$PROXYSQL_SSL_MODE"} \
+                      ${PROXYSQL_SSL_MODE:+"--ssl-ca=$PROXYSQL_SSL_CA"} \
+                      ${args} -e "${query}")
     retvalue=$?
   fi
 
@@ -179,7 +204,7 @@ function parse_args() {
    # TODO: kennt, what happens if we don't have a functional getopt()?
     # Check if we have a functional getopt(1)
     if ! getopt --test; then
-        go_out="$(getopt --options=hv --longoptions=runtime,main,stats,monitor,files,table:,with-stats-reset,login-file:,login-password:,login-password-file:,use-stdin-for-credentials,version,help \
+        go_out="$(getopt --options=hv --longoptions=runtime,main,stats,monitor,files,table:,with-stats-reset,login-file:,login-password:,login-password-file:,use-stdin-for-credentials,proxysql-ssl-mode:,proxysql-ssl-ca:,version,help \
         --name="$(basename "$0")" -- "$@")"
         check_cmd $? "$LINENO" "Script error: getopt() failed with arguments: $*"
         eval set -- "$go_out"
@@ -253,6 +278,16 @@ function parse_args() {
                 USE_STDIN_FOR_CREDENTIALS=1
                 shift
                 ;;
+            --proxysql-ssl-mode )
+                check_option_not_empty "$LINENO" "$1" "$2" || exit 1
+                SSL_MODE_OPTION=$2
+                shift 2
+                ;;
+            --proxysql-ssl-ca )
+                check_option_not_empty "$LINENO" "$1" "$2" || exit 1
+                SSL_CA_OPTION=$2
+                shift 2
+                ;;
             -v | --version )
                 version
                 exit 0
@@ -264,15 +299,28 @@ function parse_args() {
         esac
     done
 
-    if [[ $# -eq 0 && -z $LOGIN_FILE ]]; then
-        # If no credentials have been provided, try the default
-        # mysql client credentials
+    # Server certificate verification with the default mysql client
+    # credentials: only the command-line settings are used, so a CA
+    # must be given on the command line
+    local client_config_ssl_mode=""
+    if [[ -n $SSL_CA_OPTION ]]; then
+        client_config_ssl_mode=$(get_client_ssl_mode "$LINENO" "$SSL_MODE_OPTION" "$SSL_CA_OPTION" \
+                                   "--proxysql-ssl-mode" "--proxysql-ssl-ca") || exit 1
+    fi
 
-        mysql -e "SHOW tables" 2>/dev/null | grep -q "runtime_proxysql_servers"
+    # If no credentials have been provided, try the default
+    # mysql client credentials (not if --proxysql-ssl-mode is given
+    # without --proxysql-ssl-ca)
+    if [[ $# -eq 0 && -z $LOGIN_FILE && ( -z $SSL_MODE_OPTION || -n $SSL_CA_OPTION ) ]]; then
+        mysql ${client_config_ssl_mode:+"--ssl-mode=$client_config_ssl_mode"} \
+              ${client_config_ssl_mode:+"--ssl-ca=$SSL_CA_OPTION"} \
+              -e "SHOW tables" 2>/dev/null | grep -q "runtime_proxysql_servers"
         if [[ $? -eq 0 ]]; then
             echo -e "Connecting to ProxySQL with the default MySQL client credentials"
             echo -e "Usually found in ~/.my.cnf"
             CREDENTIALS_FROM_CLIENT_CONFIG=1
+            PROXYSQL_SSL_MODE=$client_config_ssl_mode
+            PROXYSQL_SSL_CA=$SSL_CA_OPTION
         fi
     fi
 
@@ -320,6 +368,7 @@ function parse_args() {
                 exit 1
             else
                 source /etc/proxysql-admin.cnf
+                CREDENTIALS_FROM_ADMIN_CONFIG=1
                 USER=$PROXYSQL_USERNAME
                 PASSWORD=$PROXYSQL_PASSWORD
                 HOST=$PROXYSQL_HOSTNAME
@@ -343,6 +392,25 @@ function parse_args() {
             error "$LINENO" "One of the user, password, host, or port parameterd is missing."
             exit 1
         fi
+
+        # Server certificate verification: the command line overrides
+        # /etc/proxysql-admin.cnf (if it was read).  For a local ProxySQL,
+        # the CA defaults to the one in the ProxySQL datadir.
+        [[ -n $SSL_MODE_OPTION ]] && PROXYSQL_SSL_MODE=$SSL_MODE_OPTION
+        [[ -n $SSL_CA_OPTION ]] && PROXYSQL_SSL_CA=$SSL_CA_OPTION
+        if [[ -n $PROXYSQL_SSL_MODE && -z $PROXYSQL_SSL_CA && -n ${PROXYSQL_DATADIR:-} ]] && is_loopback_host "$HOST"; then
+            PROXYSQL_SSL_CA="${PROXYSQL_DATADIR}/proxysql-ca.pem"
+        fi
+        PROXYSQL_SSL_MODE=$(get_client_ssl_mode "$LINENO" "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA" \
+                              "--proxysql-ssl-mode (PROXYSQL_SSL_MODE)" "--proxysql-ssl-ca (PROXYSQL_SSL_CA)") || exit 1
+
+        # The warning can only be hidden in /etc/proxysql-admin.cnf,
+        # so it is only printed if that file is used
+        if [[ $CREDENTIALS_FROM_ADMIN_CONFIG -eq 1 && -z $PROXYSQL_SSL_MODE && $CLIENT_SSL_WARNING != "no" ]]; then
+            warn_client_ssl_not_verified "" "ProxySQL" \
+              "--proxysql-ssl-mode/--proxysql-ssl-ca" \
+              "CLIENT_SSL_WARNING='no' in /etc/proxysql-admin.cnf"
+        fi
     fi
 
 }
@@ -353,7 +421,12 @@ parse_args "$@"
 # Run a test to see if we can connect
 TABLES=$(mysql_exec -BN "SELECT 1" >/dev/null)
 if [[ $? -ne 0 ]]; then
-    error "$LINENO" "Cannot connect to the server at $HOST:$PORT"
+    if [[ -n $PROXYSQL_SSL_MODE ]]; then
+        error "$LINENO" "Cannot connect to the server at $HOST:$PORT" \
+                        "$(get_client_ssl_hint "ProxySQL" "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA")"
+    else
+        error "$LINENO" "Cannot connect to the server at $HOST:$PORT"
+    fi
     echo -e "Please check that the address is correct and the server is online"
     exit 1
 fi

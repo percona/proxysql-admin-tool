@@ -210,11 +210,30 @@ Options:
   --proxysql-password[=<password>]   ProxySQL service password
   --proxysql-port=<port_num>         ProxySQL service port number
   --proxysql-hostname=<host_name>    ProxySQL service hostname
+  --proxysql-ssl-mode=[VERIFY_CA|VERIFY_IDENTITY]
+                                     Use SSL for the connections from this script to
+                                     ProxySQL and verify the ProxySQL server certificate.
+                                     (default: VERIFY_CA if --proxysql-ssl-ca is set,
+                                     otherwise the server certificate is not verified)
+  --proxysql-ssl-ca=<path>           The CA certificate file used to verify the ProxySQL
+                                     server certificate.
+                                     (default, if --proxysql-ssl-mode is set and the
+                                     ProxySQL hostname is local: <proxysql-datadir>/proxysql-ca.pem)
 
   --cluster-username=<user_name>     Percona XtraDB Cluster node username
   --cluster-password[=<password>]    Percona XtraDB Cluster node password
   --cluster-port=<port_num>          Percona XtraDB Cluster node port number
   --cluster-hostname=<host_name>     Percona XtraDB Cluster node hostname
+  --cluster-ssl-mode=[VERIFY_CA|VERIFY_IDENTITY]
+                                     Use SSL for the connections from this script to the
+                                     cluster nodes and verify their server certificates.
+                                     (default: VERIFY_CA if --cluster-ssl-ca is set,
+                                     otherwise the server certificates are not verified)
+  --cluster-ssl-ca=<path>            The CA certificate file used to verify the cluster
+                                     node server certificates (required with --cluster-ssl-mode).
+                                     If the server certificates are not verified, a warning is
+                                     printed (set CLIENT_SSL_WARNING='no' in the configuration
+                                     file to hide it).
 
   --cluster-app-username=<user_name> Percona XtraDB Cluster node application username
   --cluster-app-password[=<password>] Percona XtraDB Cluster node application password
@@ -245,6 +264,8 @@ Options:
                                      (default: 100)
   --use-ssl=[yes|no]                 If set to 'yes', then connections between ProxySQL
                                      and the backend servers will use SSL.
+                                     This does not affect the connections made by this
+                                     script (see --cluster-ssl-mode and --proxysql-ssl-mode).
                                      (default: no)
   --writers-are-readers=[yes|no|backup]
                                      If set to 'yes', then all writers (backup-writers also)
@@ -335,10 +356,16 @@ function version()
 # Exits if we could not connect to the proxysql instance
 #
 function proxysql_connection_check() {
+  local ssl_hint=""
+
+  if [[ -n $PROXYSQL_SSL_MODE ]]; then
+    ssl_hint=$(get_client_ssl_hint "ProxySQL" "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA")
+  fi
   proxysql_exec "$LINENO" "SELECT 1" >/dev/null
   check_cmd $? "$LINENO" "ProxySQL connection check failed."\
                        "\n-- Could not connect to ProxySQL at $PROXYSQL_HOSTNAME:$PROXYSQL_PORT"\
-                       "\n-- Please check the ProxySQL connection parameters and status."
+                       "\n-- Please check the ProxySQL connection parameters and status."\
+                       "${ssl_hint}"
   debug "$LINENO" "ProxySQL connection check succeeded"
 }
 
@@ -355,10 +382,16 @@ function proxysql_connection_check() {
 # Exits if we could not connect to a cluster node
 #
 function cluster_connection_check() {
+  local ssl_hint=""
+
+  if [[ -n $CLUSTER_SSL_MODE ]]; then
+    ssl_hint=$(get_client_ssl_hint "cluster" "$CLUSTER_SSL_MODE" "$CLUSTER_SSL_CA")
+  fi
   mysql_exec "$LINENO" "SELECT @@PORT" >/dev/null
   check_cmd $? "$LINENO" "Server connection check failed."\
                        "\n-- Could not connect to the server at $CLUSTER_HOSTNAME:$CLUSTER_PORT"\
-                       "\n-- Please check the connection parameters and status."
+                       "\n-- Please check the connection parameters and status."\
+                       "${ssl_hint}"
   debug "$LINENO" "server connection check succeeded"
 }
 
@@ -1854,10 +1887,14 @@ function parse_args() {
     "proxysql-password::"
     "proxysql-hostname:"
     "proxysql-port:"
+    "proxysql-ssl-mode:"
+    "proxysql-ssl-ca:"
     "cluster-username:"
     "cluster-password::"
     "cluster-hostname:"
     "cluster-port:"
+    "cluster-ssl-mode:"
+    "cluster-ssl-ca:"
     "monitor-username:"
     "monitor-password:"
     "cluster-app-username:"
@@ -2113,6 +2150,16 @@ function parse_args() {
         PROXYSQL_PORT="$2"
         shift 2
         ;;
+      --proxysql-ssl-mode )
+        check_option_not_empty "$LINENO" "$1" "$2" || exit 1
+        PROXYSQL_SSL_MODE="$2"
+        shift 2
+        ;;
+      --proxysql-ssl-ca )
+        check_option_not_empty "$LINENO" "$1" "$2" || exit 1
+        PROXYSQL_SSL_CA="$2"
+        shift 2
+        ;;
       --cluster-username )
         CLUSTER_USERNAME="$2"
         shift 2
@@ -2141,6 +2188,16 @@ function parse_args() {
         ;;
       --cluster-port )
         CLUSTER_PORT="$2"
+        shift 2
+        ;;
+      --cluster-ssl-mode )
+        check_option_not_empty "$LINENO" "$1" "$2" || exit 1
+        CLUSTER_SSL_MODE="$2"
+        shift 2
+        ;;
+      --cluster-ssl-ca )
+        check_option_not_empty "$LINENO" "$1" "$2" || exit 1
+        CLUSTER_SSL_CA="$2"
         shift 2
         ;;
       --monitor-username )
@@ -2553,6 +2610,47 @@ function parse_args() {
     readonly CLUSTER_APP_USERNAME
     #shellcheck disable=SC2034
     readonly CLUSTER_APP_PASSWORD
+  fi
+
+  # Server certificate verification for the connections to ProxySQL.
+  # For a local ProxySQL, the CA defaults to the one in the ProxySQL datadir.
+  if [[ -n $PROXYSQL_SSL_MODE && -z $PROXYSQL_SSL_CA ]] && is_loopback_host "$PROXYSQL_HOSTNAME"; then
+    PROXYSQL_SSL_CA="${PROXYSQL_DATADIR}/proxysql-ca.pem"
+    debug "$LINENO" "Using the ProxySQL CA from the datadir: $PROXYSQL_SSL_CA"
+  fi
+  PROXYSQL_SSL_MODE=$(get_client_ssl_mode "$LINENO" "$PROXYSQL_SSL_MODE" "$PROXYSQL_SSL_CA" \
+                        "--proxysql-ssl-mode (PROXYSQL_SSL_MODE)" "--proxysql-ssl-ca (PROXYSQL_SSL_CA)") || exit 1
+
+  # Server certificate verification for the connections to the cluster nodes
+  CLUSTER_SSL_MODE=$(get_client_ssl_mode "$LINENO" "$CLUSTER_SSL_MODE" "$CLUSTER_SSL_CA" \
+                        "--cluster-ssl-mode (CLUSTER_SSL_MODE)" "--cluster-ssl-ca (CLUSTER_SSL_CA)") || exit 1
+
+  readonly PROXYSQL_SSL_MODE
+  readonly PROXYSQL_SSL_CA
+  readonly CLUSTER_SSL_MODE
+  readonly CLUSTER_SSL_CA
+
+  if [[ $CLIENT_SSL_WARNING != "yes" && $CLIENT_SSL_WARNING != "no" ]]; then
+    error "" "Invalid CLIENT_SSL_WARNING value: '$CLIENT_SSL_WARNING'"
+    echo "Please use one of these values: 'yes', 'no'"
+    exit 1
+  fi
+  readonly CLIENT_SSL_WARNING
+
+  if [[ $CLIENT_SSL_WARNING == "yes" ]]; then
+    if [[ -z $PROXYSQL_SSL_MODE && -z $CLUSTER_SSL_MODE ]]; then
+      warn_client_ssl_not_verified "" "ProxySQL, the cluster nodes" \
+        "--proxysql-ssl-mode/--proxysql-ssl-ca, --cluster-ssl-mode/--cluster-ssl-ca" \
+        "CLIENT_SSL_WARNING='no' in the configuration file"
+    elif [[ -z $PROXYSQL_SSL_MODE ]]; then
+      warn_client_ssl_not_verified "" "ProxySQL" \
+        "--proxysql-ssl-mode/--proxysql-ssl-ca" \
+        "CLIENT_SSL_WARNING='no' in the configuration file"
+    elif [[ -z $CLUSTER_SSL_MODE ]]; then
+      warn_client_ssl_not_verified "" "the cluster nodes" \
+        "--cluster-ssl-mode/--cluster-ssl-ca" \
+        "CLIENT_SSL_WARNING='no' in the configuration file"
+    fi
   fi
 
   #
