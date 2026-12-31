@@ -184,6 +184,9 @@ These options can be run without another option:
   --adduser                          Adds the Percona XtraDB Cluster application user to the ProxySQL database
   --config-file=<config-file>        Read login credentials from a configuration file
                                      (command line options override any configuration file values)
+                                     The 'authPlugin' option in the [setup] section sets the
+                                     authentication plugin ('caching_sha2_password' (default)
+                                     or 'mysql_native_password').
   --debug                            Enables additional debug logging.
   --disable, -d                      Removes any Percona XtraDB Cluster configurations from ProxySQL
   --disable-updates                  Disable admin updates for ProxySQL cluster for the
@@ -2353,6 +2356,16 @@ function parse_args() {
     error "" "option 'nodeCheckInterval' requires a number : $NODE_CHECK_INTERVAL"
     exit 1
   fi
+
+  # The authentication plugin used for the MySQL connections and for the
+  # users created by this script. This must be set before any SQL is run.
+  AUTH_PLUGIN=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "authPlugin" "caching_sha2_password" 0)
+  if [[ $AUTH_PLUGIN != "caching_sha2_password" && $AUTH_PLUGIN != "mysql_native_password" ]]; then
+    error "" "Invalid authPlugin value: '$AUTH_PLUGIN'"
+    echo "Please use one of these values: 'caching_sha2_password', 'mysql_native_password'"
+    exit 1
+  fi
+  readonly AUTH_PLUGIN
 
   # Reset the command line for the next invocation
   eval set -- "$go_out"
