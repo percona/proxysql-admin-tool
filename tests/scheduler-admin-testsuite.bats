@@ -174,6 +174,8 @@ fi
 sudo sed -i "0,/^[ \t]*writerIsAlsoReader[ \t]*=.*$/s|^[ \t]*writerIsAlsoReader[ \t]*=.*$|writerIsAlsoReader = 1|" $WORKDIR/testsuite.toml
 sudo sed -i "0,/^[ \t]*singlePrimary[ \t]*=.*$/s|^[ \t]*singlePrimary[ \t]*=.*$|singlePrimary = true|" $WORKDIR/testsuite.toml
 sudo sed -i "0,/^[ \t]*maxNumWriters[ \t]*=.*$/s|^[ \t]*maxNumWriters[ \t]*=.*$|maxNumWriters = 1|" $WORKDIR/testsuite.toml
+# Use the same authentication plugin as the rest of the testsuite
+sudo sed -i "0,/^[ \t]*authPlugin[ \t]*=.*$/s|^[ \t]*authPlugin[ \t]*=.*$|authPlugin=\"${AUTH_PLUGIN}\"|" $WORKDIR/testsuite.toml
 
 
 

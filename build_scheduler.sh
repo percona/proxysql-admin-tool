@@ -33,7 +33,7 @@ if [[ ! -e $(command -v go 2> /dev/null)  ]]; then
 fi
 
 go mod tidy
-go build -v -a -ldflags "-X main.pxcSchedulerHandlerVersion=${PROXYSQL_ADMIN_VERSION}" -o pxc_scheduler_handler
+go build -v -a -ldflags "-X main.pxcSchedulerHandlerVersion=${PROXYSQL_ADMIN_VERSION}" -o pxc_scheduler_handler cmd/pxc-scheduler-handler/main.go
 
 if [ $? -ne 0 ]; then
   error "" "go build process failed with errors. Exiting.."

@@ -116,6 +116,24 @@ PROXYSQL_BASEDIR=$WORKDIR/proxysql-bin
     [[ "${lines[0]}" =~ ERROR.*--write-node.*expects.* ]]
 }
 
+@test "run percona-scheduler-admin with an invalid authPlugin" {
+    local config_dir
+    config_dir=$(mktemp -d)
+    sudo cp $WORKDIR/testsuite.toml "$config_dir/testsuite.toml"
+    # Replace the value, or add it to [setup] if the option is missing
+    if grep -q "^[ \t]*authPlugin[ \t]*=" "$config_dir/testsuite.toml"; then
+        sudo sed -i "s|^[ \t]*authPlugin[ \t]*=.*$|authPlugin=\"sha256_password\"|" "$config_dir/testsuite.toml"
+    else
+        sudo sed -i "s|^\[setup\][ \t]*$|[setup]\nauthPlugin=\"sha256_password\"|" "$config_dir/testsuite.toml"
+    fi
+
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_dir/testsuite.toml" --status
+    echo "$output" >&2
+    sudo rm -rf "$config_dir"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Invalid.authPlugin.value:.\'sha256_password\' ]]
+}
+
 @test "run percona-scheduler-admin --version check" {
     admin_version=$(sudo $WORKDIR/percona-scheduler-admin -v | head -1 | grep --extended-regexp -oe '[1-9]\.[0-9]\.[0-9]+')
     scheduler_version=$(sudo $WORKDIR/percona-scheduler-admin -v | head -1 | grep --extended-regexp -oe '[1-9]\.[0-9]\.[0-9]+')

@@ -159,3 +159,10 @@ maxConnections=1000
 # Defines how frequently (in milliseconds) the scheduler must be run
 #
 nodeCheckInterval=2000
+
+# --------------------------------
+# MySQL authentication plugin used by percona-scheduler-admin to connect
+# to the cluster and to create the monitor and application users.
+# Valid values: 'caching_sha2_password' (default) or 'mysql_native_password'
+#
+authPlugin="caching_sha2_password"
