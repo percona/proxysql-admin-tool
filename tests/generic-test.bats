@@ -161,6 +161,61 @@ PROXYSQL_BASEDIR=$WORKDIR/proxysql-bin
     [[ "${lines[0]}" =~ ERROR.*--server.*can.only.be.used.* ]]
 }
 
+@test "run proxysql-admin --include-users and --exclude-users without parameters" {
+    run sudo $WORKDIR/proxysql-admin --syncusers --include-users
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+
+    run sudo $WORKDIR/proxysql-admin --syncusers --exclude-users
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+}
+
+@test "run proxysql-admin --include-users and --exclude-users with a missing file" {
+    run sudo $WORKDIR/proxysql-admin --syncusers --include-users=/dummy/file/should/not/exist.list
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*--include-users ]]
+
+    run sudo $WORKDIR/proxysql-admin --sync-multi-cluster-users --exclude-users=/dummy/file/should/not/exist.list
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*--exclude-users ]]
+}
+
+@test "run proxysql-admin --include-users with a directory" {
+    run sudo $WORKDIR/proxysql-admin --syncusers --include-users=/tmp
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*--include-users ]]
+}
+
+@test "run proxysql-admin --include-users and --exclude-users with unsupported commands" {
+    # Any existing file will do: the option check comes first
+    run sudo $WORKDIR/proxysql-admin --include-users=/etc/proxysql-admin.cnf --update-cluster
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*--include-users.and.--exclude-users.options.can.only.be.used ]]
+
+    run sudo $WORKDIR/proxysql-admin --exclude-users=/etc/proxysql-admin.cnf --disable
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*--include-users.and.--exclude-users.options.can.only.be.used ]]
+}
+
+@test "run proxysql-admin with a missing SYNCUSERS_EXCLUDE_FILE in the config file" {
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    sudo cp /etc/proxysql-admin.cnf "$tmp_dir/proxysql-admin.cnf"
+    echo "export SYNCUSERS_EXCLUDE_FILE='/dummy/file/should/not/exist.list'" | sudo tee -a "$tmp_dir/proxysql-admin.cnf" > /dev/null
+
+    run sudo $WORKDIR/proxysql-admin --config-file="$tmp_dir/proxysql-admin.cnf" --syncusers
+    sudo rm -rf "$tmp_dir"
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*SYNCUSERS_EXCLUDE_FILE ]]
+}
+
 @test 'run proxysql-admin --max-connections with empty parameters' {
     run sudo $WORKDIR/proxysql-admin --max-connections
     echo "$output" >&2

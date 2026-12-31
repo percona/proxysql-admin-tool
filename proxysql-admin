@@ -115,6 +115,15 @@ declare -i REPORT_STATUS=0
 # single node (that does not need to be part of a cluster)
 declare    SINGLE_SERVER=""
 
+# These can be specified by the "--include-users=<FILE>" and
+# "--exclude-users=<FILE>" options. They filter the users that are
+# synced by --syncusers and --sync-multi-cluster-users.
+# These can also be set in the configuration file (proxysql-admin.cnf);
+# the command-line options take precedence.
+declare    SYNCUSERS_INCLUDE_FILE=""
+declare    SYNCUSERS_EXCLUDE_FILE=""
+declare -i SYNCUSERS_FILTER_ON_COMMAND_LINE=0
+
 declare -i USE_EXISTING_MONITOR_PASSWORD=0
 declare -i WITH_CLUSTER_APP_USER=1
 
@@ -263,6 +272,20 @@ Options:
   --add-query-rule                   Create query rules for synced mysql user. This is applicable only
                                      for singlewrite mode and works only with --syncusers
                                      and --sync-multi-cluster-users options.
+  --include-users=<FILE>             Sync only the MySQL users whose name matches an entry in <FILE>.
+                                     Works only with --syncusers and --sync-multi-cluster-users.
+                                     The file contains one user name per line. The MySQL LIKE
+                                     wildcards '%' and '_' can be used ('\' escapes them).
+                                     Lines starting with '#' are ignored. With --syncusers, the
+                                     users that are filtered out are removed from ProxySQL.
+                                     Can also be set with SYNCUSERS_INCLUDE_FILE in the
+                                     configuration file.
+                                     (default: all users are synced)
+  --exclude-users=<FILE>             Do not sync the MySQL users whose name matches an entry in <FILE>.
+                                     This takes precedence over --include-users.
+                                     Works only with --syncusers and --sync-multi-cluster-users.
+                                     See --include-users for the file format. Can also be set
+                                     with SYNCUSERS_EXCLUDE_FILE in the configuration file.
   --force                            This option will skip existing configuration checks in mysql_servers,
                                      mysql_users and mysql_galera_hostgroups tables. This option will
                                      work with '--enable' and '--update-cluster'.
@@ -1875,6 +1898,8 @@ function parse_args() {
     "adduser"
     "syncusers"
     "sync-multi-cluster-users"
+    "include-users:"
+    "exclude-users:"
     "update-mysql-version"
     "add-query-rule"
     "status"
@@ -2190,6 +2215,16 @@ function parse_args() {
         SYNCMULTICLUSTERUSERS=1
         NEEDS_WRITER_HOSTGROUP=1
         ;;
+      --include-users )
+        SYNCUSERS_INCLUDE_FILE="$2"
+        SYNCUSERS_FILTER_ON_COMMAND_LINE=1
+        shift 2
+        ;;
+      --exclude-users )
+        SYNCUSERS_EXCLUDE_FILE="$2"
+        SYNCUSERS_FILTER_ON_COMMAND_LINE=1
+        shift 2
+        ;;
       --add-query-rule )
         shift
         ADD_QUERY_RULE=1
@@ -2356,6 +2391,22 @@ function parse_args() {
     fi
   fi
   readonly WRITE_NODE
+
+  # The user filters are only used with syncusers
+  if [[ $SYNCUSERS -eq 1 || $SYNCMULTICLUSTERUSERS -eq 1 ]]; then
+    if [[ -n $SYNCUSERS_INCLUDE_FILE ]]; then
+      check_syncusers_filter_file "--include-users or SYNCUSERS_INCLUDE_FILE" "$SYNCUSERS_INCLUDE_FILE"
+    fi
+    if [[ -n $SYNCUSERS_EXCLUDE_FILE ]]; then
+      check_syncusers_filter_file "--exclude-users or SYNCUSERS_EXCLUDE_FILE" "$SYNCUSERS_EXCLUDE_FILE"
+    fi
+  elif [[ $SYNCUSERS_FILTER_ON_COMMAND_LINE -eq 1 ]]; then
+    error "$LINENO" "The --include-users and --exclude-users options can only be used with" \
+                  "\n--syncusers and --sync-multi-cluster-users."
+    exit 1
+  fi
+  readonly SYNCUSERS_INCLUDE_FILE
+  readonly SYNCUSERS_EXCLUDE_FILE
 
   # SINGLE_SERVER should only be used with syncusers
   if [[ -n $SINGLE_SERVER && $SYNCUSERS -ne 1 && $SYNCMULTICLUSTERUSERS -ne 1 ]]; then

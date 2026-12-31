@@ -514,6 +514,185 @@ function cluster_in_proxysql_check() {
   fi
 }
 
+# Checks that a user filter file (--include-users / --exclude-users)
+# exists and can be read. Exits on failure.
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: the option (or config variable) that specified the file
+#   2: path to the file
+#
+function check_syncusers_filter_file() {
+  local option_name=$1
+  local filter_file=$2
+
+  check_permission -e "$LINENO" "$filter_file" "user filter file (from $option_name)"
+  check_permission -f "$LINENO" "$filter_file" "user filter file (from $option_name)"
+  check_permission -r "$LINENO" "$filter_file"
+}
+
+# Converts a MySQL LIKE pattern into an anchored extended regular expression
+#   '%' matches any sequence of characters (including none)
+#   '_' matches exactly one character
+#   '\' escapes the next character ('\%', '\_', '\\')
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: the LIKE pattern
+#
+# Outputs (to stdout):
+#   The regular expression
+#
+function like_pattern_to_regex() {
+  local pattern=$1
+  local regex=""
+  local char
+  local -i i escaped=0
+
+  for (( i=0; i<${#pattern}; i++ )); do
+    char=${pattern:i:1}
+    if [[ $escaped -eq 1 ]]; then
+      escaped=0
+    elif [[ $char == "\\" ]]; then
+      escaped=1
+      continue
+    elif [[ $char == '%' ]]; then
+      regex+='.*'
+      continue
+    elif [[ $char == '_' ]]; then
+      regex+='.'
+      continue
+    fi
+
+    # Escape the characters that have a special meaning in a regex
+    case $char in
+      '.' | '[' | ']' | '(' | ')' | '{' | '}' | '*' | '+' | '?' | '|' | '^' | '$' | "\\")
+        regex+="\\${char}"
+        ;;
+      *)
+        regex+="${char}"
+        ;;
+    esac
+  done
+
+  # A trailing backslash is matched literally
+  if [[ $escaped -eq 1 ]]; then
+    regex+="\\\\"
+  fi
+
+  printf "^%s$" "$regex"
+}
+
+# Reads a user filter file and prints a regular expression for each entry
+#
+# File format:
+#   - One MySQL user name pattern per line. Patterns are matched against
+#     the user name only (ProxySQL users do not have a host part) and
+#     support the MySQL LIKE wildcards: '%' and '_' ('\' escapes them).
+#   - The pattern may be quoted with single quotes, double quotes or
+#     backticks, e.g. 'app_x\_%'
+#   - Blank lines and lines starting with '#' are ignored
+#   - Leading and trailing whitespace is ignored
+#
+# Globals:
+#   None
+#
+# Arguments:
+#   1: path to the filter file
+#
+# Outputs (to stdout):
+#   One regular expression per line
+#
+function read_syncusers_filter_file() {
+  local filter_file=$1
+  local line first last
+  local -i line_number=0
+
+  while IFS= read -r line || [[ -n $line ]]; do
+    line_number+=1
+
+    # Remove carriage returns and leading/trailing whitespace
+    line=${line//$'\r'/}
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+
+    # Skip blank lines and comments
+    if [[ -z $line || $line == \#* ]]; then
+      continue
+    fi
+
+    # Remove a pair of matching quotes around the pattern
+    if [[ ${#line} -ge 2 ]]; then
+      first=${line:0:1}
+      last=${line: -1}
+      if [[ $first == "$last" && ( $first == "'" || $first == '"' || $first == '`' ) ]]; then
+        line=${line:1:${#line}-2}
+      fi
+    fi
+
+    if [[ -z $line ]]; then
+      warning "$LINENO" "Ignoring empty entry in $filter_file (line $line_number)"
+      continue
+    fi
+
+    if [[ $line == *@* ]]; then
+      warning "$LINENO" "The entry '$line' in $filter_file (line $line_number) contains '@'."\
+                      "\n-- Entries are matched against the user name only, the host is not used."\
+                      "\n-- The whole entry will be used as a user name pattern."
+    fi
+
+    like_pattern_to_regex "$line"
+    printf "\n"
+  done < "$filter_file"
+}
+
+# Checks a user name against the include/exclude filters
+#
+# Globals:
+#   SYNCUSERS_INCLUDE_FILE
+#   syncusers_include_regexes (array, from syncusers())
+#   syncusers_exclude_regexes (array, from syncusers())
+#
+# Arguments:
+#   1: the user name
+#
+# Outputs (to stdout):
+#   Nothing if the user passes the filters, otherwise the reason
+#   why the user was filtered out
+#
+function syncusers_filter_reason() {
+  local username=$1
+  local regex
+  local -i i matched
+
+  if [[ -n $SYNCUSERS_INCLUDE_FILE ]]; then
+    matched=0
+    for (( i=0; i<${#syncusers_include_regexes[@]}; i++ )); do
+      regex=${syncusers_include_regexes[i]}
+      if [[ $username =~ $regex ]]; then
+        matched=1
+        break
+      fi
+    done
+    if [[ $matched -eq 0 ]]; then
+      printf "not in the include list"
+      return
+    fi
+  fi
+
+  for (( i=0; i<${#syncusers_exclude_regexes[@]}; i++ )); do
+    regex=${syncusers_exclude_regexes[i]}
+    if [[ $username =~ $regex ]]; then
+      printf "in the exclude list"
+      return
+    fi
+  done
+}
+
 # Synchronizes the users between ProxySQL and PXC
 #
 # This function was created to auto sync all the existing users already
@@ -524,6 +703,13 @@ function cluster_in_proxysql_check() {
 # Going forward you can add/remove application users in MySQL then
 # rerun proxysql-admin with the --syncusers switch to replicate the changes
 # to ProxySQL.
+#
+# The users that are synced can be filtered with an include list
+# (SYNCUSERS_INCLUDE_FILE) and an exclude list (SYNCUSERS_EXCLUDE_FILE),
+# see read_syncusers_filter_file() for the file format.  A user is synced
+# if it matches the include list (or no include list is given) and does
+# not match the exclude list.  With --syncusers, the users in ProxySQL that
+# are filtered out are removed from ProxySQL.
 #
 # LIMITATIONS: Will not work properly in cases where the same user name
 #              exists in MySQL with several hosts and different passwords.
@@ -536,6 +722,8 @@ function cluster_in_proxysql_check() {
 #   CLUSTER_HOSTNAME (overwrites)
 #   CLUSTER_PORT (overwrites)
 #   SINGLE_SERVER
+#   SYNCUSERS_INCLUDE_FILE
+#   SYNCUSERS_EXCLUDE_FILE
 #
 # Arguments:
 #   None
@@ -546,6 +734,30 @@ function syncusers() {
   local mysql_version
   local password_field
   local changes_made=0
+
+  # Load the user filters (used by syncusers_filter_reason)
+  local -a syncusers_include_regexes=()
+  local -a syncusers_exclude_regexes=()
+  # Hash of the user names that were filtered out
+  declare -A filtered_users_hash
+
+  if [[ -n $SYNCUSERS_INCLUDE_FILE ]]; then
+    mapfile -t syncusers_include_regexes < <(read_syncusers_filter_file "$SYNCUSERS_INCLUDE_FILE")
+    if [[ ${#syncusers_include_regexes[@]} -eq 0 ]]; then
+      # An empty include list would filter out every user (and with
+      # --syncusers, remove all the users from ProxySQL)
+      error "$LINENO" "The include list has no valid entries: $SYNCUSERS_INCLUDE_FILE"
+      exit 1
+    fi
+    echo "Syncing only the users matching the include list: $SYNCUSERS_INCLUDE_FILE"
+  fi
+  if [[ -n $SYNCUSERS_EXCLUDE_FILE ]]; then
+    mapfile -t syncusers_exclude_regexes < <(read_syncusers_filter_file "$SYNCUSERS_EXCLUDE_FILE")
+    if [[ ${#syncusers_exclude_regexes[@]} -eq 0 ]]; then
+      warning "$LINENO" "The exclude list has no valid entries: $SYNCUSERS_EXCLUDE_FILE"
+    fi
+    echo "Skipping the users matching the exclude list: $SYNCUSERS_EXCLUDE_FILE"
+  fi
 
   # If a single server has been specified with --server, use that server
   # and skip the cluster check (it may be a standalone node)
@@ -623,7 +835,7 @@ function syncusers() {
   declare -A mysql_users_full_hash    # Hash of MySQL users
   declare -A proxysql_users_full_hash # Hash of ProxySQL users
   declare -A proxysql_users_default_schema # Hash of ProxySQL users
-  local username password
+  local username password filter_reason
 
   # Populate MySQL users hash
   while read -r mysql_user; do
@@ -631,9 +843,23 @@ function syncusers() {
       continue
     fi
 
-    # Add MySQL user to hash
     username=$(echo "$mysql_user" | cut -f1)
     password=$(echo "$mysql_user" | cut -f2)
+
+    # Skip the users filtered out by the include/exclude lists
+    if [[ -n $SYNCUSERS_INCLUDE_FILE || ${#syncusers_exclude_regexes[@]} -gt 0 ]]; then
+      filter_reason=$(syncusers_filter_reason "$username")
+      if [[ -n $filter_reason ]]; then
+        # The same user may be listed more than once (one per password)
+        if [[ -z ${filtered_users_hash["${username}"]+x} ]]; then
+          echo "Skipping user (${filter_reason}): ${username}"
+          filtered_users_hash["${username}"]=1
+        fi
+        continue
+      fi
+    fi
+
+    # Add MySQL user to hash
     mysql_users_full_hash["${username}"]="$password"
 
   done < <(printf "%s\n" "${mysql_users}")
@@ -759,7 +985,11 @@ function syncusers() {
 
       if [[ -z ${mysql_users_full_hash["${username}"]} ]]; then
         # Delete the ProxySQL user
-        echo -e "\nRemoving (non-MySQL) user from ProxySQL: ${username}"
+        if [[ -n ${filtered_users_hash["${username}"]} ]]; then
+          echo -e "\nRemoving (filtered out) user from ProxySQL: ${username}"
+        else
+          echo -e "\nRemoving (non-MySQL) user from ProxySQL: ${username}"
+        fi
         proxysql_exec "$LINENO" "DELETE FROM mysql_users WHERE username='${username}' and default_hostgroup=$WRITER_HOSTGROUP_ID"
         check_cmd $? "$LINENO" "Failed to delete the user (${username}) from ProxySQL database."\
                              "\n-- Please check the ProxySQL connection parameters and status."

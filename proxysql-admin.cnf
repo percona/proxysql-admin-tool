@@ -77,6 +77,19 @@ export USE_SSL='no'
 export WRITERS_ARE_READERS='backup'
 
 # --------------------------------
+# Filters for the users synced by --syncusers and --sync-multi-cluster-users.
+# Each file contains one MySQL user name per line; the MySQL LIKE wildcards
+# '%' and '_' can be used ('\' escapes them) and lines starting with '#'
+# are ignored.
+# SYNCUSERS_INCLUDE_FILE : if set, only the matching users are synced
+# SYNCUSERS_EXCLUDE_FILE : the matching users are not synced
+#                          (takes precedence over SYNCUSERS_INCLUDE_FILE)
+# The --include-users and --exclude-users options override these values.
+#
+#export SYNCUSERS_INCLUDE_FILE='/etc/proxysql-admin.syncusers.include'
+#export SYNCUSERS_EXCLUDE_FILE='/etc/proxysql-admin.syncusers.exclude'
+
+# --------------------------------
 # MySQL authentication plugin to use when creating users.
 # Valid values: 'caching_sha2_password' (default) or 'mysql_native_password'
 #

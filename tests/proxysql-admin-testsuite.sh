@@ -22,6 +22,7 @@ AUTH_COMPAT_TEST_NAMES=(
   syncusers_basic
   syncusers_server
   syncusers_multicluster_server
+  syncusers_filter
   adduser
   user_sync_password_update
   add_query_rule

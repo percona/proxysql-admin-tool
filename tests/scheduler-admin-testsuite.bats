@@ -170,6 +170,14 @@ else
   HOST_IP="127.0.0.1"
 fi
 
+# Runs after every test. Only the user sync filter tests set
+# SYNCFILTER_DIR, so this cleans up after them even when they fail.
+teardown() {
+  if [[ -n ${SYNCFILTER_DIR:-} ]]; then
+    syncfilter_cleanup
+  fi
+}
+
 # Ensure that the config file has the same options at start
 sudo sed -i "0,/^[ \t]*writerIsAlsoReader[ \t]*=.*$/s|^[ \t]*writerIsAlsoReader[ \t]*=.*$|writerIsAlsoReader = 1|" $WORKDIR/testsuite.toml
 sudo sed -i "0,/^[ \t]*singlePrimary[ \t]*=.*$/s|^[ \t]*singlePrimary[ \t]*=.*$|singlePrimary = true|" $WORKDIR/testsuite.toml
@@ -417,6 +425,95 @@ sudo sed -i "0,/^[ \t]*maxNumWriters[ \t]*=.*$/s|^[ \t]*maxNumWriters[ \t]*=.*$|
 
   # Remove the user from proxysql
   proxysql_exec "delete from mysql_users where username='${server_user}'; load mysql users to runtime"
+}
+
+@test "run percona-scheduler-admin --sync-multi-cluster-users with --include-users and --exclude-users ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  # The escaped '_' must not match filt_appxx_web
+  echo 'filt\_app\_x\_%' > "$SYNCFILTER_DIR/include.list"
+  echo 'filt_app_x_batch' > "$SYNCFILTER_DIR/exclude.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml \
+      --sync-multi-cluster-users \
+      --include-users="$SYNCFILTER_DIR/include.list" \
+      --exclude-users="$SYNCFILTER_DIR/exclude.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO: filt_app_x_web:$(syncfilter_in_proxysql filt_app_x_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_web) -eq 1 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 0 ]]
+  echo "$LINENO: filt_appxx_web:$(syncfilter_in_proxysql filt_appxx_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_appxx_web) -eq 0 ]]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 0 ]]
+
+  [[ "$output" =~ "Skipping user (not in the include list): filt_app_z_web" ]]
+  [[ "$output" =~ "Skipping user (in the exclude list): filt_app_x_batch" ]]
+}
+
+@test "run percona-scheduler-admin --syncusers --exclude-users removes filtered users from ProxySQL ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  # Sync without a filter first, so that every test user is in ProxySQL
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --sync-multi-cluster-users
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 1 ]]
+
+  echo 'filt\_app\_z\_%' > "$SYNCFILTER_DIR/exclude.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml \
+      --syncusers --exclude-users="$SYNCFILTER_DIR/exclude.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 0 ]]
+  echo "$LINENO: filt_app_x_web:$(syncfilter_in_proxysql filt_app_x_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_web) -eq 1 ]]
+
+  [[ "$output" =~ "Removing (filtered out) user from ProxySQL: filt_app_z_web" ]]
+}
+
+@test "run percona-scheduler-admin with user filters from the config file ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  echo 'filt\_app\_z\_%' > "$SYNCFILTER_DIR/exclude-z.list"
+  echo 'filt_app_x_batch' > "$SYNCFILTER_DIR/exclude-batch.list"
+
+  # Add the option to the [setup] section of a copy of the config file
+  local config_file="$SYNCFILTER_DIR/testsuite.toml"
+  sudo cp $WORKDIR/testsuite.toml "$config_file"
+  sudo sed -i "s|^\[setup\][ \t]*$|[setup]\nsyncUsersExcludeFile=\"$SYNCFILTER_DIR/exclude-z.list\"|" "$config_file"
+  sudo grep -q "^syncUsersExcludeFile=" "$config_file"
+
+  # The filter comes from the config file
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --sync-multi-cluster-users
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 0 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 1 ]]
+
+  syncfilter_remove_from_proxysql
+
+  # The command-line option overrides the config file
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --sync-multi-cluster-users \
+      --exclude-users="$SYNCFILTER_DIR/exclude-batch.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 1 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 0 ]]
 }
 
 
