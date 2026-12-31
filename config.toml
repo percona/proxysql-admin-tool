@@ -159,3 +159,18 @@ maxConnections=1000
 # Defines how frequently (in milliseconds) the scheduler must be run
 #
 nodeCheckInterval=2000
+
+# --------------------------------
+# Optional user filters for --syncusers and --sync-multi-cluster-users.
+# Each file contains one MySQL user name per line. The MySQL LIKE
+# wildcards '%' and '_' can be used ('\' escapes them) and lines
+# starting with '#' are ignored.
+#
+# syncUsersIncludeFile : if set, only the matching users are synced
+# syncUsersExcludeFile : the matching users are not synced
+#                        (takes precedence over syncUsersIncludeFile)
+#
+# The --include-users and --exclude-users options override these values.
+#
+#syncUsersIncludeFile="/etc/proxysql-admin.syncusers.include"
+#syncUsersExcludeFile="/etc/proxysql-admin.syncusers.exclude"

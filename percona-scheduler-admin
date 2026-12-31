@@ -120,6 +120,15 @@ declare -i REPORT_STATUS=0
 # single node (that does not need to be part of a cluster)
 declare    SINGLE_SERVER=""
 
+# These can be specified by the "--include-users=<FILE>" and
+# "--exclude-users=<FILE>" options, or by the syncUsersIncludeFile and
+# syncUsersExcludeFile options in the [setup] section of the config file
+# (the command-line options take precedence). They filter the users that
+# are synced by --syncusers and --sync-multi-cluster-users.
+declare    SYNCUSERS_INCLUDE_FILE=""
+declare    SYNCUSERS_EXCLUDE_FILE=""
+declare -i SYNCUSERS_FILTER_ON_COMMAND_LINE=0
+
 # For the scheduler-admin, we do not allow prompts, so just
 # use the existing monitor password
 declare -i USE_EXISTING_MONITOR_PASSWORD=1
@@ -214,11 +223,25 @@ options by themselves or with an incorrect option causes an error.
                                      and '--sync-multi-cluster-users' options.
   --auto-assign-weights              When used with '--update-cluster', this option will auto assign
                                      the weights if in 'singlewrite' mode.
+  --exclude-users=<FILE>             Does not sync the MySQL users whose name matches an entry in <FILE>.
+                                     This takes precedence over '--include-users'.
+                                     Works only with '--syncusers' and '--sync-multi-cluster-users'.
+                                     See '--include-users' for the file format.
   --force                            Skips existing configuration checks in mysql_servers,
                                      mysql_users and mysql_galera_hostgroups tables. This option will
                                      work with '--enable' and '--update-cluster'.
                                      This will also cause certain checks to issue warnings instead
                                      of an error.
+  --include-users=<FILE>             Syncs only the MySQL users whose name matches an entry in <FILE>.
+                                     Works only with '--syncusers' and '--sync-multi-cluster-users'.
+                                     The file contains one user name per line. The MySQL LIKE
+                                     wildcards '%' and '_' can be used ('\' escapes them).
+                                     Lines starting with '#' are ignored. With '--syncusers', the
+                                     users that are filtered out are removed from ProxySQL.
+                                     (default: all users are synced)
+                                     Both options override the syncUsersIncludeFile and
+                                     syncUsersExcludeFile options in the [setup] section
+                                     of the config file.
   --remove-all-servers               When used with '--update-cluster', this will remove all
                                      servers belonging to the current cluster before
                                      updating the list.
@@ -2094,6 +2117,8 @@ function parse_args() {
     "update-write-weight:"
     "syncusers"
     "sync-multi-cluster-users"
+    "include-users:"
+    "exclude-users:"
     "update-mysql-version"
     "add-query-rule"
     "status"
@@ -2354,6 +2379,12 @@ function parse_args() {
     exit 1
   fi
 
+  # Optional user filters for --syncusers and --sync-multi-cluster-users.
+  # These are read before the command-line options are processed, so
+  # --include-users and --exclude-users override them.
+  SYNCUSERS_INCLUDE_FILE=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "syncUsersIncludeFile" "" 0)
+  SYNCUSERS_EXCLUDE_FILE=$(read_from_config_file "$LINENO" "$CONFIG_FILE" "setup" "syncUsersExcludeFile" "" 0)
+
   # Reset the command line for the next invocation
   eval set -- "$go_out"
 
@@ -2401,6 +2432,16 @@ function parse_args() {
       --sync-multi-cluster-users )
         shift
         SYNCMULTICLUSTERUSERS=1
+        ;;
+      --include-users )
+        SYNCUSERS_INCLUDE_FILE="$2"
+        SYNCUSERS_FILTER_ON_COMMAND_LINE=1
+        shift 2
+        ;;
+      --exclude-users )
+        SYNCUSERS_EXCLUDE_FILE="$2"
+        SYNCUSERS_FILTER_ON_COMMAND_LINE=1
+        shift 2
         ;;
       --add-query-rule )
         shift
@@ -2523,6 +2564,22 @@ function parse_args() {
     fi
   fi
   readonly WRITE_NODE
+
+  # The user filters are only used with syncusers
+  if [[ $SYNCUSERS -eq 1 || $SYNCMULTICLUSTERUSERS -eq 1 ]]; then
+    if [[ -n $SYNCUSERS_INCLUDE_FILE ]]; then
+      check_syncusers_filter_file "--include-users or syncUsersIncludeFile" "$SYNCUSERS_INCLUDE_FILE"
+    fi
+    if [[ -n $SYNCUSERS_EXCLUDE_FILE ]]; then
+      check_syncusers_filter_file "--exclude-users or syncUsersExcludeFile" "$SYNCUSERS_EXCLUDE_FILE"
+    fi
+  elif [[ $SYNCUSERS_FILTER_ON_COMMAND_LINE -eq 1 ]]; then
+    error "$LINENO" "The --include-users and --exclude-users options can only be used with" \
+                  "\n--syncusers and --sync-multi-cluster-users."
+    exit 1
+  fi
+  readonly SYNCUSERS_INCLUDE_FILE
+  readonly SYNCUSERS_EXCLUDE_FILE
 
   # SINGLE_SERVER should only be used with syncusers
   if [[ -n $SINGLE_SERVER && $SYNCUSERS -ne 1 && $SYNCMULTICLUSTERUSERS -ne 1 ]]; then

@@ -116,6 +116,55 @@ PROXYSQL_BASEDIR=$WORKDIR/proxysql-bin
     [[ "${lines[0]}" =~ ERROR.*--write-node.*expects.* ]]
 }
 
+@test "run percona-scheduler-admin --include-users and --exclude-users without parameters" {
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --syncusers --include-users
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --syncusers --exclude-users
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+}
+
+@test "run percona-scheduler-admin --include-users and --exclude-users with a missing file" {
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --syncusers --include-users=/dummy/file/should/not/exist.list
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*--include-users ]]
+
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --sync-multi-cluster-users --exclude-users=/tmp
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*--exclude-users ]]
+}
+
+@test "run percona-scheduler-admin --include-users and --exclude-users with unsupported commands" {
+    # Any existing file will do: the option check comes first
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --include-users=$WORKDIR/testsuite.toml --update-cluster
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*--include-users.and.--exclude-users.options.can.only.be.used ]]
+
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file=$WORKDIR/testsuite.toml --exclude-users=$WORKDIR/testsuite.toml --disable
+    echo "$output" >&2
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*--include-users.and.--exclude-users.options.can.only.be.used ]]
+}
+
+@test "run percona-scheduler-admin with a missing user filter file in the config file" {
+    local config_dir config_file
+    config_dir=$(mktemp -d)
+    config_file="$config_dir/testsuite.toml"
+    sudo cp $WORKDIR/testsuite.toml "$config_file"
+    sudo sed -i "s|^\[setup\][ \t]*$|[setup]\nsyncUsersIncludeFile=\"/dummy/file/should/not/exist.list\"|" "$config_file"
+
+    run sudo PATH=$PATH $WORKDIR/percona-scheduler-admin --config-file="$config_file" --syncusers
+    echo "$output" >&2
+    sudo rm -rf "$config_dir"
+    [ "$status" -eq 1 ]
+    [[ "$output" =~ ERROR.*Could.not.find.the.user.filter.file.*syncUsersIncludeFile ]]
+}
+
 @test "run percona-scheduler-admin --version check" {
     admin_version=$(sudo $WORKDIR/percona-scheduler-admin -v | head -1 | grep --extended-regexp -oe '[1-9]\.[0-9]\.[0-9]+')
     scheduler_version=$(sudo $WORKDIR/percona-scheduler-admin -v | head -1 | grep --extended-regexp -oe '[1-9]\.[0-9]\.[0-9]+')

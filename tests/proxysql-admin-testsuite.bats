@@ -40,6 +40,14 @@ else
   HOST_IP="127.0.0.1"
 fi
 
+# Runs after every test. Only the user sync filter tests set
+# SYNCFILTER_DIR, so this cleans up after them even when they fail.
+teardown() {
+  if [[ -n ${SYNCFILTER_DIR:-} ]]; then
+    syncfilter_cleanup
+  fi
+}
+
 
 @test "run proxysql-admin -d ($WSREP_CLUSTER_NAME)" {
   run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin -d
@@ -459,6 +467,180 @@ fi
 
   # Remove the user from proxysql
   proxysql_exec "delete from mysql_users where username='${server_user}'; load mysql users to runtime"
+}
+
+@test "run proxysql-admin --sync-multi-cluster-users --include-users ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  # Comments, blank lines and surrounding whitespace are ignored.
+  # The escaped '_' must not match filt_appxx_web.
+  cat > "$SYNCFILTER_DIR/include.list" <<'EOF'
+# App X accounts
+
+   filt\_app\_x\_%
+EOF
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --sync-multi-cluster-users --include-users="$SYNCFILTER_DIR/include.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO: filt_app_x_web:$(syncfilter_in_proxysql filt_app_x_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_web) -eq 1 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 1 ]]
+  echo "$LINENO: filt_appxx_web:$(syncfilter_in_proxysql filt_appxx_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_appxx_web) -eq 0 ]]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 0 ]]
+
+  [[ "$output" =~ "Skipping user (not in the include list): filt_app_z_web" ]]
+  [[ "$output" =~ "Skipping user (not in the include list): filt_appxx_web" ]]
+}
+
+@test "run proxysql-admin with --exclude-users taking precedence over --include-users ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  echo 'filt\_app\_x\_%' > "$SYNCFILTER_DIR/include.list"
+  # Quoted entries are accepted
+  echo "'filt_app_x_batch'" > "$SYNCFILTER_DIR/exclude.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --sync-multi-cluster-users \
+      --include-users="$SYNCFILTER_DIR/include.list" \
+      --exclude-users="$SYNCFILTER_DIR/exclude.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO: filt_app_x_web:$(syncfilter_in_proxysql filt_app_x_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_web) -eq 1 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 0 ]]
+
+  [[ "$output" =~ "Skipping user (in the exclude list): filt_app_x_batch" ]]
+}
+
+@test "run proxysql-admin --syncusers --exclude-users removes filtered users from ProxySQL ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  # Sync without a filter first, so that every test user is in ProxySQL
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --sync-multi-cluster-users
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 1 ]]
+
+  echo 'filt\_app\_z\_%' > "$SYNCFILTER_DIR/exclude.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --syncusers --exclude-users="$SYNCFILTER_DIR/exclude.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 0 ]]
+  echo "$LINENO: filt_app_x_web:$(syncfilter_in_proxysql filt_app_x_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_web) -eq 1 ]]
+
+  [[ "$output" =~ "Removing (filtered out) user from ProxySQL: filt_app_z_web" ]]
+}
+
+@test "run proxysql-admin --sync-multi-cluster-users --exclude-users keeps filtered users in ProxySQL ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  # Sync without a filter first, so that every test user is in ProxySQL
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --sync-multi-cluster-users
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo 'filt\_app\_z\_%' > "$SYNCFILTER_DIR/exclude.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --sync-multi-cluster-users --exclude-users="$SYNCFILTER_DIR/exclude.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  # --sync-multi-cluster-users never removes users
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 1 ]]
+  [[ "$output" =~ "Skipping user (in the exclude list): filt_app_z_web" ]]
+  [[ ! "$output" =~ "Removing (filtered out) user from ProxySQL: filt_app_z_web" ]]
+}
+
+@test "run proxysql-admin --syncusers with an empty include list ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  local users_before users_after
+  users_before=$(proxysql_exec "SELECT COUNT(*) FROM runtime_mysql_users" | awk '{print $0}')
+
+  printf '# no entries\n\n' > "$SYNCFILTER_DIR/include.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --syncusers --include-users="$SYNCFILTER_DIR/include.list"
+  echo "$output" >&2
+  [ "$status" -ne 0 ]
+  [[ "$output" =~ "The include list has no valid entries" ]]
+
+  # Nothing may be removed from ProxySQL
+  users_after=$(proxysql_exec "SELECT COUNT(*) FROM runtime_mysql_users" | awk '{print $0}')
+  echo "$LINENO: users before:$users_before after:$users_after" >&2
+  [[ $users_before -eq $users_after ]]
+}
+
+@test "run proxysql-admin with user filters from the config file ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+
+  echo 'filt\_app\_z\_%' > "$SYNCFILTER_DIR/exclude-z.list"
+  echo 'filt_app_x_batch' > "$SYNCFILTER_DIR/exclude-batch.list"
+
+  local config_file="$SYNCFILTER_DIR/proxysql-admin.cnf"
+  sudo cp /etc/proxysql-admin.cnf "$config_file"
+  echo "export SYNCUSERS_EXCLUDE_FILE='$SYNCFILTER_DIR/exclude-z.list'" | sudo tee -a "$config_file" > /dev/null
+
+  # The filter comes from the config file
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --config-file="$config_file" --sync-multi-cluster-users
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 0 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 1 ]]
+
+  syncfilter_remove_from_proxysql
+
+  # The command-line option overrides the config file
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --config-file="$config_file" --sync-multi-cluster-users \
+      --exclude-users="$SYNCFILTER_DIR/exclude-batch.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+  echo "$LINENO: filt_app_z_web:$(syncfilter_in_proxysql filt_app_z_web) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_app_z_web) -eq 1 ]]
+  echo "$LINENO: filt_app_x_batch:$(syncfilter_in_proxysql filt_app_x_batch) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_app_x_batch) -eq 0 ]]
+}
+
+@test "run proxysql-admin --sync-multi-cluster-users --server --include-users ($WSREP_CLUSTER_NAME)" {
+  [[ -n $TEST_NAME && ! $TEST_NAME =~ syncusers_filter ]] && skip;
+  syncfilter_setup
+  SYNCFILTER_USES_ASYNC=1
+
+  local user
+  for user in "${SYNCFILTER_ASYNC_USERS[@]}"; do
+    mysql_exec "$HOST_IP" "$ASYNC_PORT" "CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED WITH ${AUTH_PLUGIN} BY 'passwd';"
+  done
+
+  echo 'filt\_srv\_in' > "$SYNCFILTER_DIR/include.list"
+
+  run sudo PATH=$WORKDIR:$PATH $WORKDIR/proxysql-admin --sync-multi-cluster-users \
+      --server=${HOST_IP}:${ASYNC_PORT} --include-users="$SYNCFILTER_DIR/include.list"
+  echo "$output" >&2
+  [ "$status" -eq 0 ]
+
+  echo "$LINENO: filt_srv_in:$(syncfilter_in_proxysql filt_srv_in) expect:1" >&2
+  [[ $(syncfilter_in_proxysql filt_srv_in) -eq 1 ]]
+  echo "$LINENO: filt_srv_out:$(syncfilter_in_proxysql filt_srv_out) expect:0" >&2
+  [[ $(syncfilter_in_proxysql filt_srv_out) -eq 0 ]]
 }
 
 

@@ -518,3 +518,88 @@ function find_openssl_binary()
   printf "%s" "${openssl_executable}"
   return 0
 }
+
+
+#
+# Helpers for the user sync filter tests (--include-users / --exclude-users)
+#
+# The tests create these users in the cluster. The filter files use
+# patterns such as 'filt\_app\_x\_%', so 'filt_appxx_web' checks that
+# an escaped '_' only matches a literal underscore.
+#
+# Note: no 'declare' here. bats' load() sources this file inside a
+# function, so 'declare' would make these local to load() and they
+# would be gone by the time the tests run.
+#
+SYNCFILTER_USERS=(filt_app_x_web filt_app_x_batch filt_appxx_web filt_app_z_web)
+SYNCFILTER_ASYNC_USERS=(filt_srv_in filt_srv_out)
+
+# Directory for the test's filter files; set by syncfilter_setup().
+# The bats files' teardown() cleans up whenever this is set.
+SYNCFILTER_DIR=""
+SYNCFILTER_USES_ASYNC=0
+
+# Creates the filter test users in the cluster and removes any
+# copies of them from ProxySQL
+#
+# Globals:
+#   SYNCFILTER_USERS, SYNCFILTER_DIR (sets)
+#   HOST_IP, PORT_3, AUTH_PLUGIN
+#
+function syncfilter_setup() {
+  local user
+
+  SYNCFILTER_DIR=$(mktemp -d)
+  chmod 755 "$SYNCFILTER_DIR"
+
+  for user in "${SYNCFILTER_USERS[@]}"; do
+    mysql_exec "$HOST_IP" "$PORT_3" "CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED WITH ${AUTH_PLUGIN} BY 'Secret1!';"
+  done
+
+  # Give the cluster some time for this to replicate
+  sleep 3
+
+  syncfilter_remove_from_proxysql
+}
+
+# Removes the filter test users from ProxySQL
+function syncfilter_remove_from_proxysql() {
+  proxysql_exec "DELETE FROM mysql_users WHERE username LIKE 'filt%'; LOAD MYSQL USERS TO RUNTIME; SAVE MYSQL USERS TO DISK;"
+}
+
+# Drops the filter test users from the cluster (and the async node, if used),
+# removes them from ProxySQL and deletes the filter files
+#
+# Globals:
+#   SYNCFILTER_USERS, SYNCFILTER_ASYNC_USERS, SYNCFILTER_USES_ASYNC
+#   SYNCFILTER_DIR (resets)
+#   HOST_IP, PORT_3, ASYNC_PORT
+#
+function syncfilter_cleanup() {
+  local user
+
+  for user in "${SYNCFILTER_USERS[@]}"; do
+    mysql_exec "$HOST_IP" "$PORT_3" "DROP USER IF EXISTS '${user}'@'%';"
+  done
+  if [[ $SYNCFILTER_USES_ASYNC -eq 1 ]]; then
+    for user in "${SYNCFILTER_ASYNC_USERS[@]}"; do
+      mysql_exec "$HOST_IP" "$ASYNC_PORT" "DROP USER IF EXISTS '${user}'@'%';"
+    done
+  fi
+
+  syncfilter_remove_from_proxysql
+
+  if [[ -n $SYNCFILTER_DIR ]]; then
+    rm -rf "$SYNCFILTER_DIR"
+  fi
+  SYNCFILTER_DIR=""
+}
+
+# Prints the number of runtime ProxySQL users with this name (0 or 1)
+#
+# Arguments:
+#   1: the user name
+#
+function syncfilter_in_proxysql() {
+  proxysql_exec "SELECT COUNT(DISTINCT username) FROM runtime_mysql_users WHERE username='$1'" | awk '{print $0}'
+}
